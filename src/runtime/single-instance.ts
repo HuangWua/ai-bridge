@@ -17,6 +17,7 @@ export interface LockInfo {
   readyAt: string | null;
   processIdentity?: string;
   maintenanceReadyAt?: string | null;
+  supportsConfigPause?: boolean;
   configDigest?: string;
   maxConcurrentUsers?: number;
   fileAckTimeoutMs?: number;
@@ -67,6 +68,7 @@ export class InstanceLock {
           startedAt: new Date().toISOString(),
           configPath: path.resolve(configPath),
           version: BRIDGE_VERSION,
+          supportsConfigPause: true,
           readyAt: null,
           processIdentity: (await processIdentity(process.pid)) ?? "unknown",
         };

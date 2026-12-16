@@ -9,6 +9,10 @@ export class BridgeMaintenanceError extends Error {
   constructor() { super("Bridge 正在维护，输入未接收；请在维护结束后重新发送。"); this.name = "BridgeMaintenanceError"; }
 }
 
+export class ConfigWarmupError extends Error {
+  constructor() { super("共享能力仍在后台检查，配置未修改。请稍后重试。"); }
+}
+
 interface AdmissionLease { gate: MaintenanceAdmissionGate; active: boolean }
 const admitted = new AsyncLocalStorage<AdmissionLease>();
 
@@ -49,20 +53,25 @@ export class MaintenanceAdmissionGate {
 
 export interface MaintenanceSnapshot { idle: boolean; counts: Record<string, number>; blockers: string[] }
 
-type MaintenanceOptions = { replacingConfig?: boolean; switchingCli?: boolean };
+type MaintenanceOptions = { replacingConfig?: boolean; switchingCli?: boolean; applyingConfig?: boolean };
 
 /** COUNT-only, query_only snapshot. No migration, recovery, body or attachment data reads. */
 export function maintenanceSnapshot(database: BridgeDatabase, options: MaintenanceOptions = {}): MaintenanceSnapshot {
-  // A CLI hot switch leaves delivery state intact. Only exempt a finished
-  // final text attempt on a finished task, never an upload or an active send.
-  const cli = options.switchingCli && !options.replacingConfig;
-  const history = cli ? `WITH historical AS (
+  // Neither a CLI switch nor an in-place settings change replays a finished
+  // final reply. A settings restart must also rule out recoverable file work.
+  // Installation and scope replacement keep the full reconciliation check.
+  const allowHistory = (options.switchingCli || options.applyingConfig) && !options.replacingConfig;
+  const history = allowHistory ? `WITH historical AS (
     SELECT d.id, d.task_id FROM delivery_attempts d JOIN tasks owner ON owner.id=d.task_id
     WHERE owner.status IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') AND owner.finished_at IS NOT NULL
       AND d.outcome='UNCERTAIN' AND d.finished_at IS NOT NULL
       AND d.channel_kind='reply-final' AND d.artifact_id IS NULL
+      ${options.applyingConfig ? `AND d.input_revision=owner.input_revision
+        AND owner.delivery_status IN ('UNCERTAIN','FAILED','DELIVERED')
+        AND NOT EXISTS (SELECT 1 FROM artifacts f WHERE f.task_id=owner.id
+          AND f.delivery_status NOT IN ('DELIVERED','FAILED'))` : ""}
   ) ` : "";
-  const uncertain = cli
+  const uncertain = allowHistory
     ? "(t.delivery_status='UNCERTAIN' AND NOT EXISTS (SELECT 1 FROM historical h WHERE h.task_id=t.id))"
     : "t.delivery_status='UNCERTAIN'";
   const queries: Record<string, string> = {
@@ -85,7 +94,7 @@ export function maintenanceSnapshot(database: BridgeDatabase, options: Maintenan
     cardActions: "SELECT count(*) n FROM card_actions WHERE status='CLAIMED'",
     outbox: "SELECT count(*) n FROM outbox WHERE status IN ('PENDING','SENDING','UNCERTAIN') OR (status='FAILED' AND attempts<8)",
     deliveries: `${history}SELECT count(*) n FROM delivery_attempts d WHERE outcome IN ('SENDING','UNCERTAIN')
-      ${cli ? "AND NOT EXISTS (SELECT 1 FROM historical h WHERE h.id=d.id)" : ""}`,
+      ${allowHistory ? "AND NOT EXISTS (SELECT 1 FROM historical h WHERE h.id=d.id)" : ""}`,
     resources: "SELECT count(*) n FROM session_workspaces WHERE state IN ('CREATING','CLEANING')",
     archives: "SELECT count(*) n FROM sessions WHERE lifecycle_state='ARCHIVING'",
   };
@@ -115,7 +124,7 @@ export async function readMaintenanceSnapshot(stateDir: string, options: Mainten
 }
 
 export const maintenanceRequestSchema = z.object({ schemaVersion: z.literal(1), requestId: z.string().uuid(), operationId: z.string().max(96),
-  bootId: z.string().min(1).max(128), action: z.enum(["PAUSE", "RESUME", "SWITCH_CLI"]), requestedAt: z.iso.datetime() }).strict();
+  bootId: z.string().min(1).max(128), action: z.enum(["PAUSE", "PAUSE_CONFIG", "RESUME", "SWITCH_CLI"]), requestedAt: z.iso.datetime() }).strict();
 export const maintenanceAckSchema = z.object({ schemaVersion: z.literal(1), requestId: z.string().uuid(), operationId: z.string().max(96),
   bootId: z.string().min(1).max(128), status: z.enum(["IDLE", "BUSY", "RESUMED"]), blockers: z.array(z.string().max(80)),
   activeOperations: z.number().int().nonnegative(), acknowledgedAt: z.iso.datetime() }).strict();
@@ -183,6 +192,13 @@ export class MaintenanceServer {
       await ack("RESUMED", []); return;
     }
     if (this.pausedOperation && this.pausedOperation !== request.operationId) { await ack("BUSY", ["maintenanceOperation"]); return; }
+    if (request.action === "PAUSE_CONFIG" && !this.pausedOperation && (this.gate.paused || this.gate.activeOperations)) {
+      // Discovery can exceed the normal drain timeout. Keep admission open:
+      // only a confirmed warmup-only refusal is safe for the caller to retry.
+      const warming = !this.gate.paused && this.gate.onlyWarming;
+      await ack("BUSY", [warming ? "warmup" : "inFlightOrUnknown"]).catch(() => undefined);
+      return;
+    }
     this.gate.close(); this.pausedOperation = request.operationId;
     try {
       let timer: NodeJS.Timeout | undefined;
@@ -190,7 +206,7 @@ export class MaintenanceServer {
         await Promise.race([(async () => { await this.pause(); await this.gate.drain(); })(),
           new Promise<never>((_,reject) => { timer = setTimeout(() => reject(new Error("维护排空超时")), 5_000); })]);
       } finally { clearTimeout(timer); }
-      const snapshot = await readMaintenanceSnapshot(this.stateDir);
+      const snapshot = await readMaintenanceSnapshot(this.stateDir, { applyingConfig: request.action === "PAUSE_CONFIG" });
       await ack(snapshot.idle ? "IDLE" : "BUSY", snapshot.blockers);
       if (snapshot.idle) return;
     } catch { await ack("BUSY", ["inFlightOrUnknown"]); }
@@ -198,7 +214,7 @@ export class MaintenanceServer {
   }
 }
 
-export async function requestMaintenance(stateDir: string, bootId: string, operationId: string, action: "PAUSE" | "RESUME" | "SWITCH_CLI", timeoutMs = 10_000): Promise<void> {
+export async function requestMaintenance(stateDir: string, bootId: string, operationId: string, action: z.infer<typeof maintenanceRequestSchema>["action"], timeoutMs = 10_000): Promise<void> {
   requireRuntimeId(operationId);
   const { randomUUID } = await import("node:crypto");
   const requestId = randomUUID();
@@ -212,10 +228,13 @@ export async function requestMaintenance(stateDir: string, bootId: string, opera
       throw error;
     });
     if (ack?.requestId === requestId && ack.operationId === operationId && ack.bootId === bootId
-      && (action === "PAUSE" ? ack.status !== "RESUMED" : ack.status === "RESUMED" || (action === "SWITCH_CLI" && ack.status === "BUSY"))) {
+      && (action === "PAUSE" || action === "PAUSE_CONFIG" ? ack.status !== "RESUMED" : ack.status === "RESUMED" || (action === "SWITCH_CLI" && ack.status === "BUSY"))) {
       if (action === "SWITCH_CLI" && ack.status === "BUSY") {
         if (ack.blockers.length === 1 && ack.blockers[0] === "warmup") throw new Error("CLI_WARMUP");
         throw new Error(ack.blockers.includes("cliSelection") ? "CLI_STALE" : "CLI_BUSY");
+      }
+      if (action === "PAUSE_CONFIG" && ack.status === "BUSY" && ack.blockers.length === 1 && ack.blockers[0] === "warmup") {
+        throw new ConfigWarmupError();
       }
       if (ack.status === "BUSY") throw new Error(`Bridge 维护切换被阻断：${ack.blockers.join("、")}`);
       return;

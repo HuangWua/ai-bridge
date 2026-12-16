@@ -8,6 +8,8 @@ import { ConfigManager, type ConfigServiceLifecycle } from "../../src/config/man
 import type { CapabilityInventorySnapshot } from "../../src/config/inventory.js";
 import { BridgeDatabase } from "../../src/storage/database.js";
 import { InstanceLock } from "../../src/runtime/single-instance.js";
+import { MaintenanceAdmissionGate, MaintenanceServer } from "../../src/runtime/maintenance.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { testConfig } from "../helpers.js";
 
 class FakeLifecycle implements ConfigServiceLifecycle {
@@ -127,6 +129,52 @@ test("config apply rejects stale snapshots and active task state", async () => {
     await rm(env.directory, { recursive: true, force: true });
   }
 });
+
+for (const incoming of [false, true]) {
+  test(`配置只等待后台预热，等待时接单且新工作阻断应用 (incoming=${incoming})`, async t => {
+    const env = await fixture(), lifecycle = new FakeLifecycle(true);
+    const boot = await InstanceLock.acquire(env.state, env.configPath);
+    const gate = new MaintenanceAdmissionGate();
+    let pauses = 0, finishWarmup!: () => void, finishWork: (() => void) | undefined;
+    const warming = gate.run(() => new Promise<void>(resolve => { finishWarmup = resolve; }), "warmup");
+    const server = new MaintenanceServer(env.state, boot.info.token, gate, async () => { pauses++; }, async () => {});
+    server.start();
+    t.after(async () => {
+      finishWarmup();
+      finishWork?.();
+      await server.stop();
+      await boot.release();
+      await rm(env.directory, { recursive: true, force: true });
+    });
+    const manager = new ConfigManager(env.configPath, { lifecycle });
+    const base = await manager.snapshot(), draft = structuredClone(base.config);
+    draft.limits.maxQueuedTasks = 11;
+    const pending = manager.apply(draft, base.config.revision, base.digest);
+    const file = path.join(env.state, ".runtime/maintenance-ack.json");
+    let ack;
+    for (let i = 0; i < 100 && !ack; i++) {
+      await delay(30);
+      ack = await readFile(file, "utf8").catch(() => undefined);
+    }
+    assert.deepEqual(JSON.parse(ack!).blockers, ["warmup"]);
+    assert.equal(gate.paused, false);
+    assert.equal(pauses, 0);
+    const work = incoming ? gate.run(() => new Promise<void>(resolve => { finishWork = resolve; })) : undefined;
+    finishWarmup();
+    await warming;
+    if (incoming) {
+      await assert.rejects(pending, /inFlightOrUnknown/);
+      assert.equal((await manager.snapshot()).digest, base.digest);
+      finishWork?.();
+      await work;
+    } else {
+      assert.equal((await pending).applied, true);
+    }
+    assert.equal(gate.paused, false);
+    assert.equal(pauses, incoming ? 0 : 1);
+    assert.equal(lifecycle.restarts, pauses);
+  });
+}
 
 for (const changedBoot of [false, true]) {
   test(`failed idle recheck resumes only the paused boot (changed=${changedBoot})`, async t => {

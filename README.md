@@ -2,11 +2,13 @@
 
 在企业微信里私聊 Codex，连续追问、查阅团队资料、处理表格并收取生成的文件。**只需维护者在一台 Mac 上安装，团队成员用企业微信就能提问。**
 
-**[下载 AI Bridge 4.2.9 安装包（macOS · DMG）](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.9/AI-Bridge-4.2.9-macOS-arm64.dmg)** · [版本说明](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.9) · [SHA-256 校验文件](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.9/SHA256SUMS.txt)
+**[下载 AI Bridge 4.2.10 安装包（macOS · DMG）](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/AI-Bridge-4.2.10-macOS-arm64.dmg)** · [版本说明](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.10) · [SHA-256 校验文件](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/SHA256SUMS.txt)
 
 适用于 **Apple 芯片 Mac、macOS 14 及以上版本**。安装包内置服务、控制台和 Node.js，支持首次安装和单独补装控制台。升级已有服务请看[升级与回退](docs/operations.md)。
 
-**曾经装过，找不到 App 或看到 `RUNNING`？** 退出旧安装器，用 4.2.9 点击「开始准备」。看到「已安装服务，缺少控制台」后，点击「仅补装控制台」。完成后点击「打开 AI Bridge」或「在访达中显示」。不要删除锁文件或状态目录。
+**没有对话在处理，仍无法确认应用？** 4.2.10 修复了历史文字回执导致的空闲误判。已有服务请按[维护手册](docs/operations.md#upgrade)升级。补装控制台会保留原服务版本。
+
+**曾经装过，找不到 App 或看到 `RUNNING`？** 退出旧安装器，用 4.2.10 点击「开始准备」。看到「已安装服务，缺少控制台」后，点击「仅补装控制台」。完成后点击「打开 AI Bridge」或「在访达中显示」。不要删除锁文件或状态目录。
 
 [首次安装](#install) · [私聊用法](#chat) · [共享范围](#sharing) · [常见问题](#faq) · [从源码安装](#source)
 
@@ -74,7 +76,7 @@
 <a id="faq"></a>
 ## 常见问题
 
-**安装后找不到 App，重试显示「已有安装」或 `RUNNING`，怎么办？** 在访达按 `⌘⇧G`，输入 `~/Applications`。如果没有 AI Bridge，请使用本版 DMG 检查并补装。4.2.6 和 4.2.8 的服务分别补回同版本控制台，原服务、配置和会话保留。补装无需再输入机器人凭据。如果未出现补装选项，请按[维护手册](docs/operations.md)中的「首次安装中断」核对错误码。
+**安装后找不到 App，重试显示「已有安装」或 `RUNNING`，怎么办？** 在访达按 `⌘⇧G`，输入 `~/Applications`。如果没有 AI Bridge，请使用本版 DMG 检查并补装。支持为 4.2.6、4.2.8、4.2.9 和 4.2.10 的官方安装补回同版本控制台，保留原服务、配置和会话。补装无需再输入机器人凭据。如果未出现补装选项，请按[维护手册](docs/operations.md)中的「首次安装中断」核对错误码。
 
 **关掉控制台后还能用吗？** 可以。后台服务由当前用户的登录启动项管理。请保持该用户已登录、Mac 清醒且网络可用。
 
@@ -90,7 +92,7 @@
 使用 DMG 安装后无需再执行以下步骤。
 
 <details>
-<summary>展开查看 v4.2.9 源码下载、构建与安装步骤</summary>
+<summary>展开查看 v4.2.10 源码下载、构建与安装步骤</summary>
 
 **1. 准备构建环境和机器人**
 
@@ -104,12 +106,12 @@
 
 **2. 下载源码并检查构建**
 
-[下载 v4.2.9 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.9.zip) 并解压。在终端输入 `cd`，按一下空格键，将解压后的文件夹拖入终端并按回车。
+[下载 v4.2.10 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.10.zip) 并解压。在终端输入 `cd`，按一下空格键，将解压后的文件夹拖入终端并按回车。
 
 也可以用 Git 获取同一版本。两种方式任选一种。
 
 ```sh
-git clone --depth 1 --branch v4.2.9 https://github.com/HuangWua/ai-bridge.git ai-bridge
+git clone --depth 1 --branch v4.2.10 https://github.com/HuangWua/ai-bridge.git ai-bridge
 cd ai-bridge
 ```
 

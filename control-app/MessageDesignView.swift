@@ -114,7 +114,7 @@ struct MessageDesignView: View {
         if let issue = store.inputBatchConfigurationIssues.first { return issue.message }
         if let issue = store.messageOutputConfigurationIssues.first { return issue.message }
         if store.nonMessageDesignChangeCount > 0 { return "含其他页面草稿，请到“变更与回滚”统一处理。" }
-        if store.hasChanges && store.snapshot?.canApply != true { return "暂时无法应用，请查看维护状态。草稿已保留。" }
+        if store.hasChanges, let reason = store.snapshot?.configurationBlocker { return reason }
         if store.hasChanges { return "预览差异并确认后才会应用。正在运行的服务将重启。" }
         return "效果预览使用合成样例，不会发消息或调用模型。"
     }

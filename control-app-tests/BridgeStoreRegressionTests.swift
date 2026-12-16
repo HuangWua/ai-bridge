@@ -1458,6 +1458,50 @@ private func testPrivateSummaryPageIsScopedToCurrentRevision() async throws {
 }
 
 @MainActor
+private func testConfigurationStatusRefreshPreservesQueueDraft() async throws {
+    var initial = config(revision: 65)
+    initial.setValue(.number(10), at: ["limits", "maxQueuedTasks"])
+    let blocked = RuntimeMaintenanceSnapshot(idle: false, blockers: ["tasks", "batches", "deliveries"])
+    let base = ControlSnapshot(maintenanceSnapshot: blocked, config: initial, digest: "r65",
+                               service: service(revision: 65), contexts: nil, canApply: false)
+    var ready = service(revision: 65)
+    ready.maintenanceSnapshot = .init(idle: true, blockers: [])
+    var sending = ready
+    sending.maintenanceSnapshot = .init(idle: false, blockers: ["deliveries"])
+    let client = ScriptedClient(responses: [
+        "snapshot": [try json(base)], "history": [.array([])],
+        "service": [try json(ready), try json(sending), try json(ready), try json(ready), try json(ready)],
+    ])
+    let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
+    await store.refresh()
+    store.setInt(["limits", "maxQueuedTasks"], value: 11)
+    guard let draft = store.draft else { throw RegressionFailure.assertion("缺少排队上限草稿") }
+    let change = ConfigChange(path: "/limits/maxQueuedTasks", before: .number(10), after: .number(11), risk: "low")
+    let preview = ConfigPreview(currentRevision: 65, nextRevision: 66, currentDigest: "r65", candidateDigest: "r66",
+                                candidate: draft, changes: [change], changeDigest: "queue", configurationWarnings: [], inventoryWarnings: [])
+    await client.enqueueForTest(command: "preview", value: try json(preview))
+    await store.previewChanges()
+    try require(!store.canApply && store.snapshot?.configurationBlocker?.contains("交付") == true, "交付待核对需单独提示")
+    try await store.refreshReadyStatus()
+    try require(store.canApply && store.snapshot?.configurationBlocker == nil, "确认空闲后清除上次的阻断")
+    try await store.refreshReadyStatus()
+    try require(!store.canApply, "预览后新出现的交付仍须阻断")
+    await store.applyChanges()
+    let writes = await client.requests(for: "apply")
+    try require(writes.isEmpty, "阻断时不得提交已打开的确认框")
+    try await store.refreshReadyStatus()
+    await client.failNext("service")
+    do {
+        try await store.refreshReadyStatus()
+        throw RegressionFailure.assertion("状态读取失败要保守阻断")
+    } catch ControlClientError.operationFailed { }
+    try require(!store.canApply && store.snapshot?.configurationBlocker?.contains("无法核对") == true, "读取失败不应误报正在回复")
+    try await store.refreshReadyStatus()
+    try require(store.canApply && store.preview?.changeDigest == "queue" && store.draft == draft && store.revision == 65,
+                "同修订状态恢复时保留未应用的排队修改和已核对预览")
+}
+
+@MainActor
 private func testDashboardReadKeepsDraftAndMaintenanceBlock() async throws {
     let base = ControlSnapshot(maintenanceSnapshot: .init(idle: false, blockers: ["delivery"]),
                                config: config(revision: 7), digest: "blocked", service: service(revision: 7),
@@ -1612,6 +1656,7 @@ private struct BridgeStoreRegressionTests {
         do {
             try await testPrivateSummaryPageIsScopedToCurrentRevision()
             try await testDashboardReadKeepsDraftAndMaintenanceBlock()
+            try await testConfigurationStatusRefreshPreservesQueueDraft()
             try await testDashboardDiscardsLateStatus(fullSync: false)
             try await testDashboardDiscardsLateStatus(fullSync: true)
             try await testServiceRejectsOtherRevisionWhileEditing()

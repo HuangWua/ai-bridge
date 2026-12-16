@@ -480,6 +480,10 @@ final class BridgeStore: ObservableObject {
 
     func applyChanges() async {
         guard let draft, let preview, let baseRevision = draftBaseRevision, let baseDigest = draftBaseDigest else { return }
+        if let reason = snapshot?.configurationBlocker {
+            errorMessage = reason
+            return
+        }
         guard !draftConflict, !preview.changes.isEmpty else {
             errorMessage = draftConflict ? "正式配置已变化，当前草稿不能应用。" : "没有可应用的实质变更。"
             return
@@ -525,7 +529,7 @@ final class BridgeStore: ObservableObject {
             return
         }
         guard snapshot?.canApply == true else {
-            errorMessage = "有对话正在回复或排队，暂不能应用配置。"
+            errorMessage = snapshot?.configurationBlocker ?? "请先同步服务状态。"
             return
         }
         guard preview?.changes.isEmpty == false else {
@@ -544,6 +548,10 @@ final class BridgeStore: ObservableObject {
 
     func rollback(to revision: Int) async {
         guard let baseRevision = draftBaseRevision, let baseDigest = draftBaseDigest else { return }
+        if let reason = snapshot?.configurationBlocker {
+            errorMessage = reason
+            return
+        }
         guard !hasChanges, !draftConflict else {
             errorMessage = "恢复历史修订前，请先处理当前未应用草稿。"
             return
@@ -575,7 +583,17 @@ final class BridgeStore: ObservableObject {
         guard !isBusy, !shouldObserveService, let snapshot else { return }
         serviceStatusGeneration += 1
         let generation = serviceStatusGeneration
-        let service = try await call(.request("service", fields: ["action": .string("status")]), as: ServiceStatus.self)
+        let service: ServiceStatus
+        do {
+            service = try await call(.request("service", fields: ["action": .string("status")]), as: ServiceStatus.self)
+        } catch {
+            // A failed or superseded poll must never enable a configuration change.
+            guard !Task.isCancelled, !isBusy, generation == serviceStatusGeneration, snapshot.digest == self.snapshot?.digest else { return }
+            var last = snapshot.service
+            last.maintenanceSnapshot = .init(idle: false, blockers: ["STATE_NOT_INSPECTABLE"])
+            try await replaceServiceStatus(last)
+            throw error
+        }
         try Task.checkCancellation()
         guard !isBusy, generation == serviceStatusGeneration, snapshot.digest == self.snapshot?.digest else { return }
         try await replaceServiceStatus(service)
@@ -1039,15 +1057,18 @@ final class BridgeStore: ObservableObject {
     private func replaceServiceStatus(_ service: ServiceStatus) async throws {
         if let current = snapshot {
             let sameRevision = service.runtime.configRevision == revision
+            // Some service actions (and older helpers) only return task counts.
+            // Keep the last maintenance check until a matching read replaces it.
+            let maintenance = (sameRevision ? service.maintenanceSnapshot : nil) ?? current.maintenanceSnapshot
             snapshot = ControlSnapshot(
                 runtimeManagement: current.runtimeManagement,
-                maintenanceSnapshot: current.maintenanceSnapshot,
+                maintenanceSnapshot: maintenance,
                 config: current.config,
                 digest: current.digest,
                 service: sameRevision ? service : current.service,
                 contexts: current.contexts,
                 canApply: sameRevision && service.runtime.tasks.queuedTasks == 0 && service.runtime.tasks.activeTasks == 0
-                    && current.maintenanceSnapshot?.idle != false
+                    && (maintenance?.idle ?? current.canApply)
             )
             guard sameRevision else {
                 preview = nil

@@ -120,6 +120,7 @@ struct ServiceStartupProgress: Codable, Sendable {
 }
 
 struct ServiceStatus: Codable, Sendable {
+    var maintenanceSnapshot: RuntimeMaintenanceSnapshot? = nil
     var lifecycle: String? = nil
     var startup: ServiceStartupProgress? = nil
     var actionOutcome: String? = nil
@@ -248,6 +249,25 @@ struct ControlSnapshot: Codable, Sendable {
     let service: ServiceStatus
     let contexts: SessionContextSnapshot?
     let canApply: Bool
+
+    var configurationBlocker: String? {
+        guard !canApply else { return nil }
+        let reasons = Set(maintenanceSnapshot?.blockers ?? [])
+        if reasons.contains("STATE_NOT_INSPECTABLE") { return "暂时无法核对服务状态，请稍后同步。" }
+        let tasks = service.runtime.tasks
+        if tasks.activeTasks > 0 || tasks.queuedTasks > 0 {
+            return "正在处理 \(tasks.activeTasks) 个任务，排队 \(tasks.queuedTasks) 个。请等任务结束后再应用。"
+        }
+        if !reasons.isDisjoint(with: ["receivingAttachments", "waitingAttachmentSnapshots"]) {
+            return "正在接收或校验附件，请稍后再应用。"
+        }
+        if !reasons.isDisjoint(with: ["deliveries", "outbox"]) {
+            return "有发送或交付结果待核对，请查看“会话与存储”。"
+        }
+        if !reasons.isDisjoint(with: ["tasks", "batches"]) { return "还有未结束或待核对的任务，请查看“会话与存储”。" }
+        if !reasons.isDisjoint(with: ["archives", "resources"]) { return "正在维护会话或工作目录，请稍后再应用。" }
+        return "暂不能应用配置，请同步后核对服务状态。"
+    }
 }
 
 struct ConfigChange: Codable, Identifiable, Sendable {

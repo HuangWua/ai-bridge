@@ -9,7 +9,10 @@ import { canonicalDigest } from "../../src/config/canonical.js";
 import type { ServiceOperations, ServiceStatusSnapshot } from "../../src/control/local-service.js";
 import { readLaunchAgentAutoStart, writeLaunchAgentAutoStart } from "../../src/control/launch-agent.js";
 import { parseControlRequest } from "../../src/control/protocol.js";
-import { BridgeControlService } from "../../src/control/service.js";
+import { BridgeControlService, type ControlSnapshot } from "../../src/control/service.js";
+import { BridgeDatabase } from "../../src/storage/database.js";
+import { InstanceLock } from "../../src/runtime/single-instance.js";
+import { MaintenanceAdmissionGate, MaintenanceServer, readMaintenanceSnapshot, requestMaintenance } from "../../src/runtime/maintenance.js";
 import { testConfig } from "../helpers.js";
 
 function stoppedStatus(): ServiceStatusSnapshot {
@@ -342,6 +345,108 @@ test("capability inventory is rejected when formal config changes during a scan"
   } finally {
     await rm(env.directory, { recursive: true, force: true });
   }
+});
+
+test("配置预览、应用与恢复共用空闲判断，保留已结束的未确认文字回执", async t => {
+  const env = await fixture();
+  const service = new FakeService();
+  service.isRunning = async () => true;
+  const manager = new ConfigManager(env.configPath, { lifecycle: service });
+  const control = new BridgeControlService(env.configPath, { service, config: manager });
+  const base = (await manager.snapshot()).config;
+  base.limits.maxQueuedTasks = 10;
+  await writeFile(env.configPath, JSON.stringify(base));
+  const state = base.stateDir;
+  const boot = await InstanceLock.acquire(state, env.configPath);
+  const db = new BridgeDatabase(path.join(state, "bridge.sqlite"));
+  const gate = new MaintenanceAdmissionGate();
+  let pauses = 0, resumes = 0, addSend = false;
+  const server = new MaintenanceServer(state, boot.info.token, gate, async () => {
+    pauses++;
+    if (addSend) db.beginSend({ id: "new", intentId: "new", taskId: null, artifactId: null, channelKind: "reply-final" });
+  }, async () => { resumes++; });
+  t.after(async () => {
+    await server.stop();
+    db.close();
+    await boot.release();
+    await rm(env.directory, { recursive: true, force: true });
+  });
+  db.initialize();
+  const now = new Date().toISOString();
+  db.createSession({
+    id: "s", sessionKey: "chat", installationId: base.installationId, botId: "bot", senderId: "member",
+    channelKey: "member", projectAlias: "test", sessionAlias: "member-test", codexThreadId: null, selectedSkill: null,
+    selectedSkillPluginId: null, selectedModel: null, selectedReasoningEffort: null, createdAt: now, updatedAt: now,
+  });
+  db.db.prepare(`INSERT INTO input_batches(id,scope_key_hash,installation_id,bot_id,sender_id,channel_key,project_alias,
+      session_id,status,intent_kind,first_received_at,last_received_at,quiet_deadline_at,hard_deadline_at,quiet_window_ms,
+      hard_window_ms,media_wait_ms,max_items,config_revision,created_at,updated_at)
+      VALUES('batch','scope',?,'bot','member','member','test','s','DISPATCHED','EXECUTION',?,?,?,?,5000,20000,30000,20,1,?,?)`)
+    .run(base.installationId, now, now, now, now, now, now);
+  db.createTask({
+    id: "t", sessionId: "s", senderId: "member", projectAlias: "test", inputBatchId: "batch", prompt: "test",
+    mode: "analyze", status: "FAILED", phase: "failed", codexThreadId: null, codexTurnId: null,
+    model: null, reasoningEffort: null, configRevision: 1, policyDigest: "policy", worktreePath: null,
+    worktreeBaseCommit: null, resultText: null, errorText: null, deliveryStatus: "UNCERTAIN",
+    createdAt: now, updatedAt: now, startedAt: now, finishedAt: now,
+  });
+  const text = { id: "d", intentId: "t:final", taskId: "t", artifactId: null, channelKind: "reply-final" };
+  assert.ok(db.beginSend(text));
+  db.finishSend("d", "UNCERTAIN", 5010);
+  const history = () => db.db.prepare("SELECT * FROM delivery_attempts WHERE id='d'").get();
+  const before = history();
+  const strict = ["tasks", "batches", "deliveries"];
+  assert.deepEqual((await readMaintenanceSnapshot(state, { replacingConfig: true })).blockers, strict);
+  const idle = async () => (await readMaintenanceSnapshot(state, { applyingConfig: true })).idle;
+  assert.equal(await idle(), true);
+  assert.deepEqual((await readMaintenanceSnapshot(state, { applyingConfig: true, replacingConfig: true })).blockers, strict);
+  for (const change of ["status='RUNNING'", "status='QUEUED'", "finished_at=NULL", "input_revision=1", "delivery_status='PENDING'"]) {
+    db.db.exec(`UPDATE tasks SET ${change}`);
+    assert.equal(await idle(), false, change);
+    db.db.prepare("UPDATE tasks SET status='FAILED',finished_at=?,input_revision=0,delivery_status='UNCERTAIN'").run(now);
+  }
+  db.createArtifact({ id: "file", taskId: "t", safePath: "test", sha256: "a".repeat(64), sizeBytes: 1,
+    mimeType: "text/plain", deliveryStatus: "NOT_STARTED", createdAt: now });
+  for (const status of ["NOT_STARTED", "PENDING", "UNCERTAIN"] as const) {
+    db.updateArtifactDelivery("file", status);
+    assert.equal(await idle(), false, status);
+  }
+  db.updateArtifactDelivery("file", "DELIVERED");
+  assert.equal(await idle(), true);
+  server.start();
+  await assert.rejects(requestMaintenance(state, boot.info.token, "install", "PAUSE", 2000), /tasks、batches、deliveries/);
+  const snapshot = await control.handle({ command: "snapshot" }) as ControlSnapshot;
+  assert.equal(snapshot.canApply, true);
+  assert.deepEqual(snapshot.maintenanceSnapshot?.blockers, []);
+  const draft = structuredClone(snapshot.config);
+  draft.limits.maxQueuedTasks = 11;
+  const request = { draft, expectedRevision: base.revision, expectedDigest: snapshot.digest };
+  const preview = await control.handle({ command: "preview", ...request }) as Awaited<ReturnType<typeof manager.preview>>;
+  assert.deepEqual(preview.changes, [{ path: "/limits/maxQueuedTasks", before: 10, after: 11, risk: "low" }]);
+  const apply = () => control.handle({ command: "apply", ...request, confirmedChangeDigest: preview.changeDigest });
+  // A send admitted between the initial check and the closed gate must still block.
+  addSend = true;
+  await assert.rejects(apply(), /deliveries/);
+  assert.equal((await manager.snapshot()).digest, snapshot.digest);
+  assert.equal(service.restarts, 0);
+  const status = async () => (await control.handle({ command: "service", action: "status" }) as Pick<ControlSnapshot, "maintenanceSnapshot">).maintenanceSnapshot;
+  assert.deepEqual((await status())?.blockers, ["deliveries"]);
+  assert.equal((await control.handle({ command: "snapshot" }) as ControlSnapshot).canApply, false);
+  await assert.rejects(apply(), /deliveries/);
+  addSend = false;
+  db.finishSend("new", "ACKED", 5);
+  assert.equal((await status())?.idle, true);
+  await apply();
+  const applied = await manager.snapshot();
+  assert.equal(applied.config.limits.maxQueuedTasks, 11);
+  await control.handle({ command: "rollback", targetRevision: base.revision, expectedRevision: applied.config.revision, expectedDigest: applied.digest });
+  assert.equal((await manager.snapshot()).config.limits.maxQueuedTasks, 10);
+  assert.deepEqual([pauses, resumes, service.restarts, gate.paused], [4, 4, 2, false]);
+  assert.equal(db.recoverInterruptedDeliveries(), 0);
+  assert.deepEqual(db.unfinishedMemberDeliveries(), []);
+  assert.equal(db.beginSend({ ...text, id: "retry" }), false);
+  assert.deepEqual(history(), before);
+  assert.deepEqual((await readMaintenanceSnapshot(state)).blockers, strict);
 });
 
 test("control service snapshots, previews and applies only the confirmed change set", async () => {

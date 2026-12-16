@@ -1,6 +1,7 @@
 import { assertInstallSettled } from "../runtime/install-fence.js";
 import { AdminOperationCoordinator, type AdminOperationContext } from "../runtime/admin-operation.js";
-import { readMaintenanceSnapshot, requestMaintenance } from "../runtime/maintenance.js";
+import { ConfigWarmupError, readMaintenanceSnapshot, requestMaintenance } from "../runtime/maintenance.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { readLock } from "../runtime/single-instance.js";
 import { constants } from "node:fs";
 import {
@@ -211,7 +212,21 @@ export class ConfigManager {
       const maintenance = async (action: "PAUSE" | "RESUME") => {
         if (this.options.maintenance) return this.options.maintenance(operationId, action);
         if (!boot) throw new Error("Bridge boot 未确认，配置应用被阻断");
-        return requestMaintenance(current.stateDir, boot.token, operationId, action);
+        // Older services reject unknown actions. Keep their stricter PAUSE.
+        if (action !== "PAUSE" || boot.supportsConfigPause !== true) {
+          return requestMaintenance(current.stateDir, boot.token, operationId, action);
+        }
+        const deadline = performance.now() + 60_000;
+        for (;;) {
+          try { return await requestMaintenance(current.stateDir, boot.token, operationId, "PAUSE_CONFIG"); }
+          catch (error) {
+            if (!(error instanceof ConfigWarmupError) || performance.now() >= deadline) throw error;
+            await delay(1_000);
+            if (performance.now() >= deadline) throw error;
+            if ((await readLock(current.stateDir))?.token !== boot.token) throw new Error("服务已重新启动，请同步后再应用配置");
+            await this.assertIdle(current.stateDir);
+          }
+        }
       };
       if (serviceWasRunning) await maintenance("PAUSE");
       let configWritten = false;
@@ -431,7 +446,7 @@ export class ConfigManager {
   }
 
   private async assertIdle(stateDir: string): Promise<void> {
-    const summary = await readMaintenanceSnapshot(stateDir);
+    const summary = await readMaintenanceSnapshot(stateDir, { applyingConfig: true });
     if (!summary.idle) throw new Error(`仍有排队任务、活动任务或待结算处理（${summary.blockers.join("、")}），配置暂不能应用`);
   }
 

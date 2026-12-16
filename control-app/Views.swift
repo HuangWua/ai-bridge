@@ -30,6 +30,7 @@ private enum SettingsPane: String, CaseIterable {
 }
 
 struct ConsoleRootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store: BridgeStore
     @State private var page: ConsolePage
     @State private var settings: SettingsPane = .service
@@ -119,6 +120,11 @@ struct ConsoleRootView: View {
         .frame(width: 200).background(AppPalette.surface)
     }
 
+    private var configurationStatusPane: SettingsPane? {
+        guard scenePhase == .active, !store.isBusy, settings == .changes || settings == .messages else { return nil }
+        return settings
+    }
+
     private var systemSettings: some View {
         VStack(spacing: 0) {
             Picker("系统设置", selection: $settings) {
@@ -136,6 +142,13 @@ struct ConsoleRootView: View {
             case .diagnostics: DiagnosticCenterView(store: store)
             case .checks: ReleaseChecksView(store: store)
             case .about: BridgeAboutView()
+            }
+        }
+        .task(id: configurationStatusPane) {
+            guard configurationStatusPane != nil else { return }
+            while !Task.isCancelled {
+                try? await store.refreshReadyStatus()
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
     }
@@ -692,6 +705,7 @@ private struct ChangesView: View {
         }
         .confirmationDialog("确认应用这组配置变更？", isPresented: $confirmApply) {
             Button("应用并执行健康检查") { Task { await store.applyChanges() } }
+                .disabled(!store.canApply)
             Button("取消", role: .cancel) {}
         } message: {
             Text(applyConfirmationMessage)
@@ -724,8 +738,8 @@ private struct ChangesView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(store.hasChanges ? "草稿与当前配置存在差异" : "草稿与当前配置一致")
                         .font(.system(size: 14, weight: .semibold)).foregroundStyle(AppPalette.navy)
-                    if store.snapshot?.canApply == false {
-                        Text("仍有对话或文件在处理，或状态暂时无法核对。暂不能应用配置。")
+                    if let reason = store.snapshot?.configurationBlocker {
+                        Text(reason)
                             .font(.caption).foregroundStyle(AppPalette.red)
                     }
                     if store.draftConflict {

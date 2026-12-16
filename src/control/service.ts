@@ -65,6 +65,11 @@ export interface ControlSnapshot {
   runtimeManagement?: { capabilityVersion: number; cliUpdates?: boolean; pendingCli?: ReturnType<typeof operationSummary> | null };
 }
 
+async function configMaintenance(stateDir: string) {
+  return readMaintenanceSnapshot(stateDir, { applyingConfig: true })
+    .catch(() => ({ idle: false, blockers: ["STATE_NOT_INSPECTABLE"] }));
+}
+
 export class BridgeControlService {
   private readonly runtime: RuntimeOperations;
   private readonly service: ServiceOperations;
@@ -106,7 +111,7 @@ export class BridgeControlService {
         const service = await this.service.status();
         const contexts = await this.contexts(snapshot.config);
         const pending = await this.runtime.pendingCli?.(snapshot.config).catch(() => null);
-        const maintenanceSnapshot = await readMaintenanceSnapshot(snapshot.config.stateDir).catch(() => ({idle:false,blockers:["STATE_NOT_INSPECTABLE"]}));
+        const maintenanceSnapshot = await configMaintenance(snapshot.config.stateDir);
         return {
           ...snapshot,
           service,
@@ -143,7 +148,11 @@ export class BridgeControlService {
       case "doctor":
         return this.doctor(this.configPath);
       case "service":
-        if (request.action === "status") return this.service.status();
+        if (request.action === "status") {
+          const { config } = await this.config.snapshot();
+          const status = await this.service.status();
+          return { ...status, maintenanceSnapshot: await configMaintenance(config.stateDir) };
+        }
         if (request.action === "start") return this.service.requestStart ? this.service.requestStart() : this.service.start();
         if (request.action === "stop") return this.service.stop();
         if (request.action === "enable-login-autostart") return this.service.setLoginAutoStart(true);
