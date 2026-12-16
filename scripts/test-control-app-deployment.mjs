@@ -111,6 +111,32 @@ test("registration failure restores the previous app and its shortcut", async t 
   assert.equal(await readlink(path.join(f.desktop, legacyApp)), path.join(f.applications, legacyApp));
 });
 
+test("DMG rechecks the exact previous App after staging and rolls it back if activation fails", async t => {
+  const f = await fixture(t);
+  const current = await f.install();
+  const inode = (await lstat(current.app)).ino;
+  const assertIntact = async () => {
+    assert.equal((await lstat(current.app)).ino, inode);
+    assert.equal(await readlink(current.link), current.app);
+    assert.deepEqual(await readdir(f.applications), [controlApp]);
+  };
+  await assert.rejects(f.install({
+    checkPrevious(previous) { assert.equal(previous.app, current.app); throw new Error("changed during preview"); },
+    register() { assert.fail("a changed installation must not be moved"); },
+  }), /changed during preview/);
+  await assertIntact();
+  await assert.rejects(f.install({
+    checkPrevious(previous) { assert.equal(previous.info.CFBundleShortVersionString, version); },
+    async register(app, receipt) {
+      assert.equal(app, current.app);
+      assert.notEqual((await lstat(app)).ino, inode);
+      assert.equal((await lstat(receipt.backup)).ino, inode);
+      throw new Error("failed to persist activation");
+    },
+  }), /failed to persist activation/);
+  await assertIntact();
+});
+
 test("unrelated applications, symlinks and desktop items survive install and uninstall", async t => {
   const f = await fixture(t);
   const target = path.join(f.applications, controlApp);

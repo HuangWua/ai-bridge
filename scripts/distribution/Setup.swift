@@ -48,19 +48,50 @@ private func unpackAndRun(_ dir: URL, _ pipe: Pipe, _ progress: @escaping (Strin
     } catch { progress("ERROR_FILES") }
 }
 
+private let installerVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+
+private struct ExistingInstallation {
+    enum Action: String { case upgrade = "UPGRADE", repair = "REPAIR", reinstall = "REINSTALL" }
+    let version: String
+    let service: String
+    let missing: Bool
+    let action: Action
+
+    init?(_ line: String) {
+        let fields = line.split(separator: " ")
+        guard fields.count == 5, fields[0] == "EXISTING",
+              let action = Action(rawValue: String(fields[4])) else { return nil }
+        version = String(fields[1])
+        service = fields[2] == "READY" ? "服务已就绪" : fields[2] == "STOPPED" ? "服务未运行" : "服务状态待核对"
+        missing = fields[3] == "MISSING"
+        self.action = action
+    }
+
+    var primaryButton: String {
+        switch action {
+        case .upgrade: "升级到 \(installerVersion)"
+        case .repair: "仅补装控制台"
+        case .reinstall: "重新安装控制台"
+        }
+    }
+}
+
 private final class SetupModel: ObservableObject {
     @Published var stage = "WELCOME"
     @Published var bot = ""
     @Published var secret = ""
+    @Published var needsQuit = false
     private var input: Pipe?
     private(set) var atConnection = false
-    private(set) var repairVersion: String?
-    private(set) var serviceReady = false
+    private(set) var existing: ExistingInstallation?
+    private(set) var upgrading = false
+    private(set) var keptBackups = false
     var canRetry: Bool {
         ["ERROR_FILES", "ERROR_DOWNLOAD", "ERROR_LOGIN", "ERROR_INPUT", "ERROR_ACCESS",
-         "ERROR_WRITE", "ERROR_SPACE", "ERROR_SERVICE", "ERROR_CONTROL"].contains(stage)
+         "ERROR_WRITE", "ERROR_SPACE", "ERROR_SERVICE", "ERROR_CONTROL", "ERROR_APP_OPEN",
+         "ERROR_BUSY", "ERROR_NOT_READY", "ERROR_PREFLIGHT", "ERROR_CHANGED", "ERROR_RESTORED"].contains(stage)
     }
-    var busy: Bool { ["UNPACK","CLI","CHECK","SERVICE","CONTROL"].contains(stage) }
+    var busy: Bool { ["UNPACK","CLI","CHECK","SERVICE","CONTROL","UPGRADE","RESTART"].contains(stage) }
     var error: Bool { stage.hasPrefix("ERROR_") }
     let messages = [
         "UNPACK": "正在解包服务和控制台…",
@@ -68,16 +99,25 @@ private final class SetupModel: ObservableObject {
         "CHECK": "正在检查运行环境并配置控制台…",
         "SERVICE": "正在启动后台服务并连接企业微信…",
         "CONTROL": "正在安装控制台…",
-        "ERROR_EXISTING": "找到了原来的控制台，已保留现有安装。可以在访达中查看它的位置。升级请按维护手册操作。",
+        "UPGRADE": "正在复核原配置和任务状态，准备备份并切换服务…",
+        "RESTART": "正在启动新版服务，核对服务、配置与控制台版本…",
+        "ERROR_EXISTING": "找到了控制台，但缺少可核对的服务安装记录。已保留原应用，请按维护手册核对。",
+        "ERROR_NEWER": "本机服务比安装包更新，已保留当前版本。请使用相同或更新版本的安装包。",
+        "ERROR_APP_OPEN": "请先处理未应用的草稿，按 ⌘Q 退出原 AI Bridge 控制台，再重试。",
+        "ERROR_NOT_READY": "原服务尚未就绪或安装资料不完整。请打开原控制台检查服务，再重试。请保留锁文件。",
+        "ERROR_BUSY": "服务尚有在途任务、后台检查或未确认的交付。已暂停升级，请核对运行概览和交付记录后重试。",
+        "ERROR_PREFLIGHT": "升级前检查未通过。请核对原服务、配置、Codex CLI 和可用空间，再重试。",
+        "ERROR_RESTORED": "新版服务启动前安装中断，已恢复原版本文件。请核对原服务状态和应用目录权限后重试。",
+        "ERROR_UNCONFIRMED": "新版已经切换，但未能确认最终状态。请打开控制台核对版本及服务，保留备份，勿重复安装。",
         "ERROR_ACCOUNT": "请使用自己的 Mac 账号打开安装包，无需管理员权限。",
         "ERROR_APP_CONFLICT": "应用程序目录中存在同名项目或无法识别的控制台。已保留原文件，请先核对。",
         "ERROR_RUNNING": "发现服务运行记录，缺少可核对的完整安装资料。请保留状态目录和锁文件，按维护手册检查。",
         "ERROR_SERVICE_EXISTS": "发现后台服务或登录启动项。请按维护手册核对服务是否就绪，保留已有数据。",
         "ERROR_DATABASE": "发现会话数据库。为保护历史记录，未继续安装。请按维护手册核对原服务。",
         "ERROR_STATE": "无法确认状态目录属于本次首次安装。请保留目录，按维护手册核对安装记录和权限。",
-        "ERROR_CHANGED": "首次安装标记或配置已变化。请退出其他安装窗口，核对原配置后再继续。未覆盖已有设置。",
+        "ERROR_CHANGED": "检查后安装状态或配置已变化。请退出其他安装窗口，核对原配置后重试。未覆盖已有设置。",
         "ERROR_CREDENTIAL_FILE": "凭据文件已变化或权限不符合要求，未覆盖。请退出其他安装窗口，核对文件权限。",
-        "ERROR_MISMATCH": "现有服务、配置或版本与安装记录不匹配，无法安全补装控制台。已保留原文件，请核对部署记录。",
+        "ERROR_MISMATCH": "现有服务、配置或控制台与安装记录不匹配。已保留原文件，请核对部署记录。",
         "ERROR_RECOVERY": "上次服务安装尚未确认或另一操作正在进行。已保留原文件，请按维护手册检查服务和部署记录。",
         "ERROR_ACCESS": "无法访问本机安装目录。请确认当前 Mac 用户有权访问自己的应用和状态目录，然后重试。",
         "ERROR_WRITE": "无法保存机器人凭据。请检查当前用户对状态目录的写入权限和磁盘空间，再点重试。",
@@ -92,8 +132,10 @@ private final class SetupModel: ObservableObject {
     func prepare() {
         guard !busy else { return }
         atConnection = false
-        repairVersion = nil
-        serviceReady = false
+        existing = nil
+        needsQuit = false
+        upgrading = false
+        keptBackups = false
         stage = "UNPACK"
         let pipe = Pipe()
         input = pipe
@@ -101,11 +143,11 @@ private final class SetupModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             unpackAndRun(dir, pipe) { phase in
                 DispatchQueue.main.async {
-                    let fields = phase.split(separator: " ")
-                    if fields.count == 3, fields.first == "REPAIR" {
-                        self.repairVersion = String(fields[1])
-                        self.serviceReady = fields[2] == "READY"
-                        self.stage = "REPAIR"
+                    if let installation = ExistingInstallation(phase) {
+                        self.existing = installation
+                        self.stage = "EXISTING"
+                    } else if phase == "BACKUPS_KEPT" {
+                        self.keptBackups = true
                     } else {
                         if phase == "READY" { self.atConnection = true }
                         self.stage = phase
@@ -118,12 +160,18 @@ private final class SetupModel: ObservableObject {
             }
         }
     }
-    func submit() {
+    func submit(repairOnly: Bool = false) {
         guard let writer = input?.fileHandleForWriting else { return }
         let payload: [String: String]
-        if stage == "REPAIR", let version = repairVersion {
-            payload = ["action": "repair", "version": version]
-            stage = "CONTROL"
+        if stage == "EXISTING", let existing {
+            guard !repairOnly || existing.missing else { return }
+            let app = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/AI Bridge.app")
+            needsQuit = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.wecomcodexbridge.control")
+                .contains { $0.bundleURL?.standardizedFileURL.path == app.standardizedFileURL.path && !$0.isTerminated }
+            guard !needsQuit else { return }
+            upgrading = existing.action == .upgrade && !repairOnly
+            payload = ["action": upgrading ? "upgrade" : "repair", "version": existing.version, "target": installerVersion]
+            stage = upgrading ? "UPGRADE" : "CONTROL"
         } else if stage == "READY" {
             payload = ["botId": bot, "botSecret": secret]
             stage = "SERVICE"
@@ -132,7 +180,7 @@ private final class SetupModel: ObservableObject {
         defer { bot = ""; secret = ""; try? writer.close() }
         do {
             try writer.write(contentsOf: JSONEncoder().encode(payload))
-        } catch { Lifecycle.installing = false; stage = repairVersion == nil ? "ERROR_INPUT" : "ERROR_RECOVERY" }
+        } catch { Lifecycle.installing = false; stage = existing == nil ? "ERROR_INPUT" : "ERROR_RECOVERY" }
     }
 }
 
@@ -158,12 +206,45 @@ private struct ControllerLocation: View {
     }
 }
 
+private struct InstallationPreview: View {
+    let installation: ExistingInstallation
+    let needsQuit: Bool
+
+    var body: some View {
+        Label(installation.missing ? "已安装服务，缺少控制台" : installation.action == .upgrade ? "可以原地升级" : "已安装当前版本",
+              systemImage: installation.action == .upgrade ? "arrow.up.circle" : "macwindow")
+            .font(.title2.bold())
+        Text("AI Bridge \(installation.version) · \(installation.service)")
+        if installation.action == .upgrade {
+            Text("升级到 \(installerVersion) 会备份原版，更新控制台和后台服务，并启动新版服务。保留配置、凭据、会话、文件和当前 Codex CLI。")
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("仅安装与服务匹配的 \(installation.version) 控制台。保留原配置和会话，无需重新输入凭据，也不会重启服务。")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if needsQuit {
+            Label("请先处理草稿，按 ⌘Q 退出原 AI Bridge，再点一次。", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+        } else if installation.missing && installation.action == .upgrade {
+            Text("也可仅补装 \(installation.version) 控制台，原服务保持不变。").foregroundStyle(.secondary)
+        } else if !installation.missing {
+            Text("继续前请处理未应用的草稿，并按 ⌘Q 退出原控制台。").foregroundStyle(.secondary)
+        } else {
+            Text("~/Applications/AI Bridge.app").font(.callout.monospaced()).textSelection(.enabled)
+        }
+    }
+}
+
 private struct Installer: View {
     @StateObject private var model = SetupModel()
-    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     private var current: Int {
         if model.stage == "DONE" { return 2 }
-        return model.atConnection || model.repairVersion != nil ? 1 : 0
+        return model.atConnection || model.existing != nil ? 1 : 0
+    }
+    private var middleStep: String {
+        guard let existing = model.existing else { return "2   连接企微" }
+        if existing.action == .upgrade && (model.stage == "EXISTING" || model.upgrading) { return "2   升级安装" }
+        return existing.missing ? "2   补装控制台" : "2   重装控制台"
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -171,14 +252,14 @@ private struct Installer: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("AI Bridge").font(.largeTitle.bold())
-                    Text("企业微信私聊助手   ·   \(version)   ·   Apple 芯片").foregroundStyle(.secondary)
+                    Text("企业微信私聊助手   ·   \(installerVersion)   ·   Apple 芯片").foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 12) {
                 ForEach(0..<3) { index in
                     VStack(alignment: .leading,spacing: 8) {
                         Capsule().fill(index <= current ? Color.accentColor : Color.secondary.opacity(0.2)).frame(height: 4)
-                        Text(["1   准备环境", model.repairVersion == nil ? "2   连接企微" : "2   补装控制台", "3   完成"][index]).font(.headline)
+                        Text(["1   准备环境", middleStep, "3   完成"][index]).font(.headline)
                     }
                 }
             }
@@ -194,13 +275,8 @@ private struct Installer: View {
                     Spacer()
                     Link("查看维护手册", destination: URL(string:"https://github.com/HuangWua/ai-bridge/blob/main/docs/operations.md#first-install")!)
                 }
-            } else if model.stage == "REPAIR", let installed = model.repairVersion {
-                Label("已安装服务，缺少控制台", systemImage: "macwindow")
-                    .font(.title2.bold())
-                Text("AI Bridge \(installed) · \(model.serviceReady ? "服务已就绪" : "服务状态待核对")")
-                Text("只补装与服务匹配的 \(installed) 控制台。无需重新输入凭据，不重启服务，保留原配置和会话。")
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("~/Applications/AI Bridge.app").font(.callout.monospaced()).textSelection(.enabled)
+            } else if model.stage == "EXISTING", let existing = model.existing {
+                InstallationPreview(installation: existing, needsQuit: model.needsQuit)
             } else if model.stage == "READY" {
                 Text("输入企微智能机器人的长连接凭据").font(.title3.bold())
                 VStack(spacing: 12) {
@@ -211,17 +287,20 @@ private struct Installer: View {
             } else if model.stage == "DONE" {
                 Label("已安装到你的应用程序目录",systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.title2.bold())
                 Text("~/Applications/AI Bridge.app").font(.callout.monospaced()).textSelection(.enabled)
-                if let installed = model.repairVersion {
-                    Text("已补装 AI Bridge \(installed) 控制台。请打开「运行概览」核对服务和企微连接状态。")
+                if model.upgrading {
+                    Text("控制台和服务均已升级到 \(installerVersion)，服务已就绪。请打开「运行概览」核对企微连接。")
+                    if model.keptBackups { Text("历史备份未能全部整理，请按维护手册核对。").foregroundStyle(.secondary) }
+                } else if let installed = model.existing {
+                    Text("已安装 AI Bridge \(installed.version) 控制台。请打开「运行概览」核对服务和企微连接状态。")
                 } else {
                     Text("在「系统设置 → 企微与服务」开启「接收私聊消息」，再到「变更与回滚」生成清单并确认应用。")
                 }
                 Text("现在可以推出安装磁盘。").foregroundStyle(.secondary)
             } else {
-                Text("首次安装或补装控制台").font(.title2.bold())
-                Text("如果上次安装后找不到 App，点击「开始准备」检查现有服务。确认匹配后可单独补装控制台。")
+                Text("安装或升级 AI Bridge").font(.title2.bold())
+                Text("点击「开始准备」检查本机版本。已有安装可直接升级，无需卸载或重填凭据。找不到 App 时，也能只补装原版控制台。")
                 Text("首次安装请登录 Codex，准备支持长连接的企微机器人并预留 3 GB 空间。同一机器人请勿连接多台设备。").foregroundStyle(.secondary)
-                Text("已有服务会保留，安装器不会替你升级。").font(.callout.bold())
+                Text("升级前会显示版本，确认后才会替换。").font(.callout.bold())
             }
             Spacer(minLength: 0)
             Divider()
@@ -232,9 +311,14 @@ private struct Installer: View {
                     ControllerLocation(canOpen: true)
                 } else {
                     Button("退出") { NSApp.terminate(nil) }.disabled(Lifecycle.installing && model.busy)
-                    if model.stage == "REPAIR" {
-                        Button("仅补装控制台") { model.submit() }.keyboardShortcut(.defaultAction)
-                    } else if model.stage == "ERROR_EXISTING" {
+                    if model.stage == "EXISTING", let existing = model.existing {
+                        if existing.missing && existing.action == .upgrade {
+                            Button("仅补装控制台") { model.submit(repairOnly: true) }
+                        } else if !existing.missing {
+                            ControllerLocation(canOpen: false)
+                        }
+                        Button(existing.primaryButton) { model.submit() }.keyboardShortcut(.defaultAction)
+                    } else if ["ERROR_EXISTING", "ERROR_UNCONFIRMED"].contains(model.stage) {
                         ControllerLocation(canOpen: false)
                     } else if model.stage == "READY" {
                         Button("安装并连接") { model.submit() }

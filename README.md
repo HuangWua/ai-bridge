@@ -2,13 +2,15 @@
 
 在企业微信里私聊 Codex，连续追问、查阅团队资料、处理表格并收取生成的文件。**只需维护者在一台 Mac 上安装，团队成员用企业微信就能提问。**
 
-**[下载 AI Bridge 4.2.10 安装包（macOS · DMG）](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/AI-Bridge-4.2.10-macOS-arm64.dmg)** · [版本说明](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.10) · [SHA-256 校验文件](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/SHA256SUMS.txt)
+**[下载 AI Bridge 4.2.10 安装包（首次安装或原地升级，90.65 MiB）](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/AI-Bridge-4.2.10-macOS-arm64-in-place.dmg)** · [版本说明与原版下载](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.10) · [SHA-256 校验文件](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.10/SHA256SUMS-in-place.txt)
 
-适用于 **Apple 芯片 Mac、macOS 14 及以上版本**。安装包内置服务、控制台和 Node.js，支持首次安装和单独补装控制台。升级已有服务请看[升级与回退](docs/operations.md)。
+适用于 **Apple 芯片 Mac、macOS 14 及以上版本**。文件名带 `in-place` 的安装包内置服务、控制台和 Node.js，支持首次安装、原地升级和单独补装控制台。
+
+**想直接替换旧版？** 用官方 DMG 安装过 4.2.6、4.2.8 或 4.2.9 的用户，先记下或应用草稿，按 `⌘Q` 退出原控制台。打开上方安装包，点击「开始准备」，核对版本后点「升级到 4.2.10」。安装器会一起更新控制台和服务，保留原配置、凭据、会话、文件及 Codex CLI。无需先卸载。已安装 4.2.10 可只重装控制台。详见[升级手册](docs/operations.md#upgrade)。
 
 **没有对话在处理，仍无法确认应用？** 4.2.10 修复了历史文字回执导致的空闲误判。已有服务请按[维护手册](docs/operations.md#upgrade)升级。补装控制台会保留原服务版本。
 
-**曾经装过，找不到 App 或看到 `RUNNING`？** 退出旧安装器，用 4.2.10 点击「开始准备」。看到「已安装服务，缺少控制台」后，点击「仅补装控制台」。完成后点击「打开 AI Bridge」或「在访达中显示」。不要删除锁文件或状态目录。
+**曾经装过，找不到 App 或看到 `RUNNING`？** 退出旧安装器，用 4.2.10 点击「开始准备」。看到「已安装服务，缺少控制台」后，可选「仅补装控制台」保留原服务。若同时显示「升级到 4.2.10」，也可直接升级。完成后点击「打开 AI Bridge」或「在访达中显示」。不要删除锁文件或状态目录。
 
 [首次安装](#install) · [私聊用法](#chat) · [共享范围](#sharing) · [常见问题](#faq) · [从源码安装](#source)
 
@@ -105,6 +107,8 @@
 | 企业微信智能机器人 | 创建支持长连接的机器人，准备好 Bot ID 和 Bot Secret。先只让自己可见，避免多台设备同时连接同一个机器人。 |
 
 **2. 下载源码并检查构建**
+
+下方标签对应 4.2.10 首发源码。需要构建支持原地升级的 DMG 时，请从[版本说明](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.10)下载「原地升级安装器源码」，再按[维护手册](docs/operations.md)构建。
 
 [下载 v4.2.10 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.10.zip) 并解压。在终端输入 `cd`，按一下空格键，将解压后的文件夹拖入终端并按回车。
 

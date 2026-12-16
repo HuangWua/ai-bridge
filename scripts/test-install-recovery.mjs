@@ -4,7 +4,7 @@ import { recoverFailedInstall } from "./install-recovery.mjs";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkInstallation, credentialIdentity, initialConfiguration, setupFailure, verifyRepairRecord } from "./distribution/first-install.mjs";
+import { checkInstallation, credentialIdentity, initialConfiguration, installationAction, lastAppliedDigest, setupFailure, verifyRepairRecord } from "./distribution/first-install.mjs";
 
 const changed = { mutationStarted: true, runtimeActivationAttempted: true, runtimeActivated: true, newPlistInstalled: true, plistBackup: true, candidateStartAttempted: false };
 function operations(failAt) {
@@ -187,7 +187,7 @@ test("提交时区分已有服务、数据库、应用冲突和凭据写入错�
   assert.equal(setupFailure(Error("private details"), "WRITE"), "WRITE");
 });
 
-test("只有缺少控制台且存在完整安装路径时可检查补装，提交凭据不会转入补装", async t => {
+test("完整安装可检查升级，缺少控制台可检查补装，提交首次安装凭据不能转入维护", async t => {
   const { state, home, current, agent, check, template } = firstInstall(t);
   initialConfiguration(state, template);
   const inspect = (existingControlApp = async () => null) => checkInstallation({
@@ -203,10 +203,47 @@ test("只有缺少控制台且存在完整安装路径时可检查补装，提�
   writeFileSync(path.join(state, ".runtime/install.json"), "pending-validation", { mode: 0o600 });
   assert.equal(await inspect(), "repair");
   await assert.rejects(check(), /RUNNING/);
-  await assert.rejects(inspect(async () => ({})), /EXISTING/);
+  assert.equal(await inspect(async () => ({})), "installed");
+  await assert.rejects(check(async () => ({})), /EXISTING/);
   rmSync(agent);
+  await assert.rejects(inspect(async () => ({})), /EXISTING/);
   symlinkSync(path.join(state, "config.json"), agent);
   await assert.rejects(inspect(), /RECOVERY/);
+});
+
+test("安装器只接受当前检查允许的版本和操作，补装永不隐式升级", () => {
+  const version = "4.2.9", target = "4.2.10";
+  const plan = { version, target, missing: false, previewDigest: "a".repeat(64) };
+  const update = { action: "upgrade", version, target };
+  const repair = { action: "repair", version };
+  assert.equal(installationAction(plan, update), "upgrade");
+  assert.equal(installationAction({ ...plan, missing: true }, update), "upgrade");
+  assert.equal(installationAction({ ...plan, missing: true }, repair), "repair");
+  assert.equal(installationAction({ ...plan, target: version }, repair), "repair");
+  for (const input of [null, {}, repair, { ...update, target: "4.2.8" }, { ...update, version: "4.2.8" }, { ...update, action: "force" }]) {
+    assert.throws(() => installationAction(plan, input), /CHANGED/);
+  }
+  assert.throws(() => installationAction({ ...plan, previewDigest: null }, update), /CHANGED/);
+  assert.throws(() => installationAction({ ...plan, target: version }, { ...update, target: version }), /CHANGED/);
+});
+
+test("服务已停止时，仅用控制台最近一次成功应用的修订与摘要核对配置", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE audit_events(id INTEGER PRIMARY KEY, event_type, actor_id, task_id, detail_json)");
+  const save = (revision, event = "config.applied", actor = "local-control-app", digest = "a".repeat(64)) =>
+    db.prepare("INSERT INTO audit_events (event_type,actor_id,task_id,detail_json) VALUES (?,?,NULL,?)")
+      .run(event, actor, JSON.stringify({ toRevision: revision, digest }));
+  assert.equal(lastAppliedDigest(db, 2), null);
+  save(2);
+  save(3, "config.apply.started");
+  save(3, "config.applied", "other");
+  assert.equal(lastAppliedDigest(db, 2), "a".repeat(64));
+  assert.equal(lastAppliedDigest(db, 3), null);
+  save(3, "config.applied", "local-control-app", "invalid");
+  assert.equal(lastAppliedDigest(db, 2), null);
+  assert.equal(lastAppliedDigest(db, 3), null);
 });
 
 test("补装核对同一部署、配置、服务、控制台和初装标记，拒绝缺失或错配的记录", () => {
@@ -236,6 +273,12 @@ test("补装核对同一部署、配置、服务、控制台和初装标记，�
   valid.marker = null;
   valid.record.components.controlApp = { version, runtimeDigest: digest };
   verifyRepairRecord(valid);
+  const later = { ...valid, configRevision: 2, configDigest: "later", attestedConfigDigest: "later" };
+  verifyRepairRecord(later);
+  for (const patch of [{ configRevision: 1 }, { configRevision: 0 }, { attestedConfigDigest: undefined },
+    { attestedConfigDigest: "other" }, { record: { ...valid.record, status: "service-ready" } }]) {
+    assert.throws(() => verifyRepairRecord({ ...later, ...patch }), /MISMATCH/);
+  }
   valid.record.components.controlApp.version = "4.2.8";
   assert.throws(() => verifyRepairRecord(valid), /MISMATCH/);
 });

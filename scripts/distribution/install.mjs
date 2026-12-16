@@ -6,18 +6,22 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readPrivateText, writePrivateJson } from "./dist/codex-runtime/files.js";
 import { AdminOperationCoordinator, processIdentity } from "./dist/runtime/admin-operation.js";
-import { assertInstallSettled } from "./dist/runtime/install-fence.js";
+import { assertInstallSettled, readInstallFence } from "./dist/runtime/install-fence.js";
 import { readLock } from "./dist/runtime/single-instance.js";
 import { bridgeBuildDigestAt } from "./dist/codex-runtime/fingerprint.js";
 import { canonicalDigest } from "./dist/config/canonical.js";
-import { checkInstallation, credentialIdentity, initialConfiguration, setupFailure, verifyRepairRecord } from "./first-install.mjs";
+import { checkInstallation, credentialIdentity, initialConfiguration, installationAction, lastAppliedDigest, setupFailure, verifyRepairRecord } from "./first-install.mjs";
 import { execFileSync } from "node:child_process";
 import { loadConfig } from "./dist/config/load.js";
 import { cliExecution } from "./dist/codex-runtime/cli-selection.js";
+import { newerVersion } from "./dist/codex-runtime/cli-release.js";
+import { planReleaseUpgrade, assertReleaseConfig } from "./dist/codex-runtime/release-upgrade.js";
 import { runtimeBundleDigest, runtimeLayout } from "./scripts/runtime-bundle.mjs";
 import { controlInfo, controlApp, bundledReader, verifySignature, verifyInstalledHelper } from "./scripts/control-app-bundle.mjs";
-import { existingControlApp, replaceControlApp } from "./scripts/control-app-deployment.mjs";
+import { existingControlApp, replaceControlApp, pruneControlBackups } from "./scripts/control-app-deployment.mjs";
 import { deploymentId, updateDeploymentManifest } from "./scripts/deployment-storage.mjs";
+import { pruneCompletedDeployment } from "./scripts/service-deployment.mjs";
+import { installLaunchAgent } from "./scripts/install-launchagent.mjs";
 
 process.umask(0o077);
 const home = os.homedir(), root = import.meta.dirname;
@@ -37,6 +41,7 @@ const check = (allowRepair = false) => checkInstallation({
 });
 const readJson = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const readReceipt = async file => JSON.parse(await readPrivateText(file));
+const target = readJson(path.join(root, "controller.json")).CFBundleShortVersionString;
 
 // The controller must point to the permanent signed Node, never the mounted DMG.
 function useInstalledNode() {
@@ -64,32 +69,71 @@ async function prepareController(directory, digest) {
   return { source, info };
 }
 
-async function installController({ source, info }, cfg, deployment, complete = false) {
+function controllerReceipt(result, info) {
+  return { installed: result.name, version: info.CFBundleShortVersionString, runtimeDigest: info.BridgeRuntimeDigest,
+    backup: result.backup ? path.basename(result.backup) : null, previousVersion: result.previousVersion };
+}
+
+async function appIdentity(app) {
+  if (!app) return null;
+  if (app.name !== controlApp) throw Error();
+  await verifySignature(app.app);
+  const dir = fs.lstatSync(app.app);
+  const executable = fs.lstatSync(path.join(app.app, "Contents/MacOS/BridgeControlApp"));
+  if (dir.uid !== process.getuid() || executable.uid !== process.getuid()) throw Error();
+  return canonicalDigest([app.info, dir.dev, dir.ino, executable.ino, executable.ctimeMs]);
+}
+
+function requireClosed() {
+  // Also check immediately before replacement in case the user reopened the
+  // console after confirming. Never terminate a window with an unsaved draft.
+  const binary = path.join(home, "Applications", controlApp, "Contents/MacOS/BridgeControlApp");
+  const commands = run("/bin/ps", ["-ww", "-x", "-o", "comm="], { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8" } });
+  if (commands.split("\n").some(line => line.trim() === binary)) {
+    failure = "APP_OPEN";
+    throw Error();
+  }
+}
+
+async function installController({ source, info }, cfg, deployment, plan, activate) {
   failure = "CONTROL";
   progress("CONTROL");
   const result = await replaceControlApp({
-    home, source, requireMissing: true,
+    home, source, requireMissing: !plan || plan.missing,
+    async checkPrevious(previous) {
+      if (!plan) return;
+      if (await appIdentity(previous) !== plan.app) throw Error();
+      requireClosed();
+    },
     async verify(staged) {
       await verifySignature(staged);
       const actual = await controlInfo(staged, controlApp);
-      await verifyInstalledHelper(actual, config, cfg, complete ? undefined : deployment);
+      await verifyInstalledHelper(actual, config, cfg, activate || plan?.complete ? undefined : deployment);
+    },
+    async register(app, installed) {
+      await verifySignature(app);
+      if (!activate) return;
+      // A failed receipt write is still inside replaceControlApp's rollback scope.
+      await activate(controllerReceipt(installed, info));
     },
   });
-  await verifySignature(result.app);
-  // Preserve a completed deployment's original backup and rollback metadata.
-  if (!complete) {
-    await updateDeploymentManifest(state, deployment, { status: "complete", configRevision: cfg.revision, components: {
-      controlApp: { installed: result.name, version: info.CFBundleShortVersionString,
-        runtimeDigest: info.BridgeRuntimeDigest, backup: null, previousVersion: null },
-    } });
+  if (activate) return;
+  // A same-build refresh must preserve the matched rollback pair.
+  if (!plan?.complete) {
+    await updateDeploymentManifest(state, deployment, { status: "complete", configRevision: cfg.revision,
+      components: { controlApp: controllerReceipt(result, info) } });
     fs.unlinkSync(marker);
+  } else if (result.backup && result.previousDigest === info.BridgeRuntimeDigest) {
+    fs.rmSync(result.backup, { recursive: true });
   }
   progress("DONE");
 }
 
-async function repairPlan() {
+async function existingPlan() {
   failure = "RECOVERY";
-  if (await check(true) !== "repair") throw Error();
+  const mode = await check(true);
+  if (!mode) throw Error();
   const fence = await assertInstallSettled(state);
   if (fence?.phase !== "COMMITTED" || !/^deployment-\d+-\d+$/u.test(fence.operationId)) throw Error();
   const record = await readReceipt(path.join(state, "deployment-backups", fence.operationId, "manifest.json"));
@@ -103,43 +147,139 @@ async function repairPlan() {
       || JSON.stringify(plist.ProgramArguments) !== JSON.stringify(args)) throw Error();
   const metadata = await readReceipt(path.join(layout.current, ".runtime-bundle.json"));
   const version = metadata.version;
-  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/u.test(version)) throw Error();
-  const directory = version === readJson(path.join(root, "controller.json")).CFBundleShortVersionString
-    ? root : path.join(root, "controllers", version);
+  if (newerVersion(version, target)) { failure = "NEWER"; throw Error(); }
+  const directory = version === target ? root : path.join(root, "controllers", version);
   const digest = fs.readFileSync(path.join(directory, "digest"), "utf8");
   if (readJson(path.join(directory, "controller.json")).CFBundleShortVersionString !== version) throw Error();
-  verifyRepairRecord({ fence, record, metadata, configRevision: cfg.revision, configDigest: canonicalDigest(cfg),
-    buildDigest: await bridgeBuildDigestAt(layout.current), controllerDigest: digest,
-    marker: exists(marker) ? await readPrivateText(marker) : null, installationId: cfg.installationId });
-  // A leftover lock alone cannot prove liveness, readiness or which app to install.
+  const previous = await existingControlApp(home);
+  if (Boolean(previous) !== (mode === "installed") || (previous && record.status !== "complete")) throw Error();
+  const app = await appIdentity(previous);
+  const actual = await runtimeBundleDigest(layout.current);
+  if (actual.sha256 !== digest || actual.files !== metadata.files) throw Error();
+  if (previous) await verifyInstalledHelper(previous.info, config, cfg);
+
+  // A leftover lock alone proves neither liveness nor service readiness.
   const boot = await readLock(state);
-  const live = boot && boot.processIdentity && boot.processIdentity === await processIdentity(boot.pid);
-  if (live && (boot.configPath !== config || boot.version !== version || (boot.readyAt &&
-      (boot.configDigest !== fence.configDigest || boot.bridgeDigest !== fence.bridgeDigest)))) throw Error();
-  return { directory, digest, version, cfg, deployment: fence.operationId, complete: record.status === "complete",
-    identity: canonicalDigest({ fence, record, metadata, plist }), ready: Boolean(live && boot.readyAt) };
+  const live = boot?.processIdentity && boot.processIdentity === await processIdentity(boot.pid);
+  const ready = Boolean(live && boot.readyAt);
+  if (live && (boot.configPath !== config || boot.version !== version || (ready &&
+      (boot.configDigest !== canonicalDigest(cfg) || boot.bridgeDigest !== fence.bridgeDigest)))) throw Error();
+  const initial = exists(marker) ? await readPrivateText(marker) : null;
+  let attestedConfigDigest = ready ? boot.configDigest : null;
+  if (!live && cfg.revision > record.configRevision) {
+    const file = path.join(state, "bridge.sqlite");
+    if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== file) throw Error();
+    const { BridgeDatabase } = await import("./dist/storage/database.js");
+    const db = new BridgeDatabase(file, { readOnly: true });
+    try { attestedConfigDigest = lastAppliedDigest(db.db, cfg.revision); }
+    finally { db.close(); }
+  }
+  verifyRepairRecord({ fence, record, metadata, configRevision: cfg.revision, configDigest: canonicalDigest(cfg),
+    attestedConfigDigest, buildDigest: await bridgeBuildDigestAt(layout.current),
+    controllerDigest: digest, marker: initial, installationId: cfg.installationId });
+  const credentials = credentialIdentity(state);
+  const identity = canonicalDigest({ fence, record, metadata, cfg, plist, app, initial, credentials, bootId: boot?.token ?? null, ready });
+  return { directory, digest, version, target, cfg, deployment: fence.operationId, complete: record.status === "complete",
+    identity, ready, app, missing: !previous, credentials, initial, canStart: ready || !exists(path.join(state, ".runtime/bridge.lock")) };
 }
 
-async function restoreController() {
+async function verifyPreview(plan) {
+  const current = await existingPlan();
+  if (current.identity !== plan.identity) { failure = "CHANGED"; throw Error(); }
+  requireClosed();
+}
+
+async function upgrade(plan) {
+  progress("UPGRADE");
+  failure = "FILES";
+  const candidate = fs.readFileSync(path.join(root, "digest"), "utf8");
+  if ((await runtimeBundleDigest(root)).sha256 !== candidate) throw Error();
+  const controller = await prepareController(root, candidate);
+  const deployment = deploymentId();
+  const { cfg } = plan;
+  failure = "PREFLIGHT";
+  try {
+    await installLaunchAgent(config, ["--deployment-id=" + deployment, "--release-upgrade=" + plan.previewDigest], {
+      async recheck(identity) {
+        if (identity.digest !== candidate || identity.version !== target) throw Error();
+        await verifyPreview(plan);
+        failure = "PREFLIGHT";
+      },
+      async install(activate) {
+        await installController(controller, cfg, deployment, plan, activate);
+        failure = "RECOVERY";
+        progress("RESTART");
+      },
+      async verifyRestored() {
+        if ((await runtimeBundleDigest(layout.current)).sha256 !== plan.digest
+            || await appIdentity(await existingControlApp(home)) !== plan.app) throw Error();
+      },
+      async verifyReady(token, release) {
+        const boot = await readLock(state);
+        if (!boot?.readyAt || boot.token !== token || boot.version !== target || boot.configPath !== config
+            || boot.processIdentity !== await processIdentity(boot.pid) || boot.bridgeDigest !== release.bridgeDigest
+            || boot.configDigest !== release.configDigest) throw Error();
+        await assertReleaseConfig(config, cfg, release);
+        credentialIdentity(state, plan.credentials);
+        const app = await existingControlApp(home);
+        if (!app || app.name !== controlApp) throw Error();
+        await verifySignature(app.app);
+        await verifyInstalledHelper(app.info, config, cfg);
+      },
+      async complete(file) {
+        const { components: { service, controlApp: installed } } = await readReceipt(file);
+        if (service.digest !== candidate || installed.runtimeDigest !== candidate || !/^backup-\d+$/u.test(service.runtimeBackup)
+            || (await runtimeBundleDigest(path.join(layout.root, service.runtimeBackup))).sha256 !== plan.digest) throw Error();
+        await updateDeploymentManifest(state, deployment, { status: "complete" });
+        if (plan.initial && await readPrivateText(marker) === plan.initial) fs.unlinkSync(marker);
+        // Rotate managed backups only after verifying the new pair and its rollback.
+        try {
+          if (installed.backup) await pruneControlBackups(home, installed.backup);
+          await pruneCompletedDeployment({ stateDir: state, launchAgents: path.dirname(agent), manifest: await readReceipt(file) });
+        } catch { progress("BACKUPS_KEPT"); }
+      },
+    });
+  } catch (error) {
+    if (error.code === "BRIDGE_RESTORED") failure = "RESTORED";
+    else if (error.code === "BRIDGE_BUSY" || error.message?.startsWith("Bridge 维护切换被阻断")) failure = "BUSY";
+    else {
+      const fence = await readInstallFence(state).catch(() => null);
+      if (!fence || fence.operationId === deployment) failure = fence?.phase === "COMMITTED" ? "UNCONFIRMED" : "RECOVERY";
+    }
+    throw error;
+  }
+  progress("DONE");
+}
+
+async function serviceExisting() {
   failure = "MISMATCH";
   if (useInstalledNode()) return;
   progress("CHECK");
-  const plan = await repairPlan();
-  const controller = await prepareController(plan.directory, plan.digest);
-  await verifyInstalledHelper(controller.info, config, plan.cfg, plan.complete ? undefined : plan.deployment);
-  progress(`REPAIR ${plan.version} ${plan.ready ? "READY" : "UNKNOWN"}`);
+  const plan = await existingPlan();
+  if (plan.version !== target && plan.canStart && plan.credentials) {
+    failure = "PREFLIGHT";
+    try {
+      plan.previewDigest = (await planReleaseUpgrade(plan.cfg, config)).previewDigest;
+    } catch (error) {
+      if (!plan.missing) throw error; // Local repair needs neither a live service nor CLI selection.
+    }
+  }
+  if (!plan.missing && plan.version !== target && !plan.previewDigest) { failure = "NOT_READY"; throw Error(); }
+  const action = plan.previewDigest ? "UPGRADE" : plan.missing ? "REPAIR" : "REINSTALL";
+  progress(["EXISTING", plan.version, plan.ready ? "READY" : plan.canStart ? "STOPPED" : "UNKNOWN",
+    plan.missing ? "MISSING" : "PRESENT", action].join(" "));
   failure = "RECOVERY";
   const input = JSON.parse(fs.readFileSync(0, "utf8"));
-  if (input.action !== "repair" || input.version !== plan.version) throw Error();
+  if (installationAction(plan, input) === "upgrade") return upgrade(plan);
+  const controller = await prepareController(plan.directory, plan.digest);
   await new AdminOperationCoordinator(state).run(async () => {
-    const current = await repairPlan();
-    if (current.identity !== plan.identity) throw Error();
-    await installController(controller, current.cfg, current.deployment, current.complete);
+    await verifyPreview(plan);
+    await installController(controller, plan.cfg, plan.deployment, plan);
   });
 }
 
 async function start() {
-  if (await check(true) === "repair") return restoreController();
+  if (await check(true)) return serviceExisting();
   const template = JSON.parse(fs.readFileSync(path.join(root,"config.example.json"),"utf8"));
   const id = initialConfiguration(state, template);
   const cfg = await loadConfig(config);

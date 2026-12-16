@@ -1,5 +1,5 @@
-// Only this installer's own unfinished preparation can be resumed. Never read
-// credential contents, or turn a missing file during submission into a new setup.
+// The first-install form can only resume its own unfinished preparation.
+// Servicing an existing installation is a separate, receipt-bound action.
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -24,27 +24,31 @@ export async function checkInstallation({ home, state, agent, current, existingC
     if (error.code) throw error;
     stop("APP_CONFLICT");
   }
-  if (app) stop("EXISTING");
-  // This is only a candidate for the read-only receipt check. Never fall
-  // through to credential preparation or a service install on a repair path.
+  // Discovery is read-only. A form submission must never enter this path.
   if (allowRepair && stat(current) && stat(agent) && stat(path.join(state, ".runtime/install.json"))) {
     privateEntry(state, true, "STATE");
     privateEntry(current, true, "RECOVERY");
     privateEntry(agent, false, "RECOVERY");
-    return "repair";
+    return app ? "installed" : "repair";
   }
+  if (app) stop("EXISTING");
   if (stat(path.join(state, ".runtime/bridge.lock"))) stop("RUNNING");
   if (stat(agent) || stat(current)) stop("SERVICE_EXISTS");
   if (stat(path.join(state, "bridge.sqlite"))) stop("DATABASE");
 }
 
-export function verifyRepairRecord({ fence, record, metadata, configRevision, configDigest, buildDigest, controllerDigest, marker, installationId }) {
+export function verifyRepairRecord({ fence, record, metadata, configRevision, configDigest, attestedConfigDigest, buildDigest, controllerDigest, marker, installationId }) {
   if (fence?.phase !== "COMMITTED" || !fence.newBootId || !fence.candidateStartAttempted
       || !/^deployment-\d+-\d+$/u.test(fence.operationId) || record?.deploymentId !== fence.operationId
       || !["service-ready", "complete"].includes(record.status)) stop("RECOVERY");
   const service = record.components?.service;
   const app = record.components?.controlApp;
-  if (record.configRevision !== configRevision || fence.configDigest !== configDigest
+  // Applying settings advances the revision without rewriting install receipts.
+  // A later revision needs the live service or a matching local apply receipt.
+  const sameRevision = record.configRevision === configRevision && fence.configDigest === configDigest;
+  const appliedSince = record.status === "complete" && Number.isSafeInteger(record.configRevision)
+    && record.configRevision > 0 && configRevision > record.configRevision && attestedConfigDigest === configDigest;
+  if ((!sameRevision && !appliedSince) || (attestedConfigDigest != null && attestedConfigDigest !== configDigest)
       || fence.bridgeDigest !== buildDigest || metadata.name !== "wecom-codex-bridge"
       || service?.version !== metadata.version || service.digest !== metadata.digest
       || !/^[a-f0-9]{64}$/u.test(controllerDigest) || metadata.digest !== controllerDigest
@@ -53,6 +57,25 @@ export function verifyRepairRecord({ fence, record, metadata, configRevision, co
       || (record.status === "complete" && (app?.version !== metadata.version || app.runtimeDigest !== metadata.digest))) {
     stop("MISMATCH");
   }
+}
+
+// An action is valid only for the preview that this installer is still holding.
+export function installationAction(plan, input) {
+  if (!input || input.version !== plan.version) stop("CHANGED");
+  if (input.action === "repair" && (plan.missing || plan.version === plan.target)) return "repair";
+  if (input.action === "upgrade" && plan.previewDigest && input.target === plan.target
+      && plan.version !== plan.target) return "upgrade";
+  stop("CHANGED");
+}
+
+// A stopped service cannot attest to changes since installation. Only read
+// the latest successful settings receipt, never task or conversation data.
+export function lastAppliedDigest(db, revision) {
+  const row = db.prepare(`SELECT json_extract(detail_json, '$.toRevision') AS revision,
+    json_extract(detail_json, '$.digest') AS digest FROM audit_events
+    WHERE actor_id='local-control-app' AND event_type='config.applied' AND task_id IS NULL
+    ORDER BY id DESC LIMIT 1`).get();
+  return row?.revision === revision && /^[a-f0-9]{64}$/u.test(row.digest) ? row.digest : null;
 }
 
 function privateEntry(file, directory, reason) {

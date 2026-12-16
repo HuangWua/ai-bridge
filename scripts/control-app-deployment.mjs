@@ -46,7 +46,7 @@ async function moveAside(app, kind) {
 
 // The registration and signature operations are supplied by the macOS installer.
 // Tests exercise the same file transaction without registering anything with LaunchServices.
-export async function replaceControlApp({ home, source, name = controlApp, verify, register, requireMissing = false }) {
+export async function replaceControlApp({ home, source, name = controlApp, verify, register, requireMissing = false, checkPrevious }) {
   const destination = location(home, name);
   const directory = path.dirname(destination.app);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -61,6 +61,7 @@ export async function replaceControlApp({ home, source, name = controlApp, verif
     await verify(staged);
     previous = await existingControlApp(home);
     if (previous && requireMissing) throw new Error("已有控制台，未覆盖原应用");
+    if (checkPrevious) await checkPrevious(previous);
     if (previous) backup = await moveAside(previous.app, "backup");
     if (await stat(destination.app)) throw new Error("应用目录已变化，未覆盖同名项目");
     const identity = await lstat(staged);
@@ -79,11 +80,12 @@ export async function replaceControlApp({ home, source, name = controlApp, verif
         shortcutResult = await ownedLink(destination) ? "桌面入口：" + destination.link : "保留桌面已有同名项目，未创建新入口";
       }
     } catch (error) {
-      if (!requireMissing || !["EPERM", "EACCES", "EROFS", "EEXIST"].includes(error.code)) throw error;
+      if (!["EPERM", "EACCES", "EROFS", "EEXIST"].includes(error.code)) throw error;
     }
-    if (register) await register(destination.app);
+    const result = { ...destination, backup, shortcutResult, previousDigest: previous?.info.BridgeRuntimeDigest, previousVersion: previous?.info.CFBundleShortVersionString ?? null };
+    if (register) await register(destination.app, result);
     if (previous && previous.name !== name && desktop?.isDirectory() && await ownedLink(previous)) await unlink(previous.link);
-    return { ...destination, backup, shortcutResult, previousDigest: previous?.info.BridgeRuntimeDigest, previousVersion: previous?.info.CFBundleShortVersionString ?? null };
+    return result;
   } catch (error) {
     if (installed) {
       const current = await stat(destination.app);

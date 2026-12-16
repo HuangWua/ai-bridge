@@ -73,13 +73,33 @@ for (const [previous, expected] of [
     const prior=JSON.parse(fs.readFileSync(path.join(destination,"controller.json"),"utf8"));
     assert.equal(prior.CFBundleShortVersionString,previous);
     assert.match(fs.readFileSync(path.join(destination,"digest"),"utf8"),/^[0-9a-f]{64}$/u);
+    // tar stores identical read-only resources once. Never link executables or
+    // Info.plist files: every controller is signed separately on the user's Mac.
+    for (const file of ["ConsoleRead.mjs", "AI Bridge.app/Contents/Resources/AppIcon.icns",
+      "AI Bridge.app/Contents/Resources/ConversationSamples.json"]) {
+      const original=path.join(candidate,file), duplicate=path.join(destination,file);
+      if (fs.readFileSync(original).equals(fs.readFileSync(duplicate))) {
+        fs.unlinkSync(duplicate);
+        fs.linkSync(original,duplicate);
+      }
+    }
   } finally {
     exec("/usr/bin/hdiutil",["detach",mount]);
     fs.rmdirSync(mount);
   }
 }
 const tar=path.join(resources,"Bridge.tar.gz");
-exec("/usr/bin/tar",["-czf",tar,"-C",candidate,"."],{env:{...process.env,COPYFILE_DISABLE:"1"}});
+// Write the current App and reader before controllers/. Future builds must
+// still be able to extract just these four entries from this DMG.
+const entries=fs.readdirSync(candidate).sort().map(file=>"./"+file);
+exec("/usr/bin/tar",["-czf",tar,"-C",candidate,...entries],{env:{...process.env,COPYFILE_DISABLE:"1"}});
+const check=fs.mkdtempSync(path.join(out,"extract-"));
+try {
+  exec("/usr/bin/tar",["-xzf",tar,"-C",check,"./AI Bridge.app","./controller.json","./ConsoleRead.mjs","./digest"]);
+  for (const file of ["AI Bridge.app/Contents/Resources/AppIcon.icns","AI Bridge.app/Contents/Resources/ConversationSamples.json","ConsoleRead.mjs"]) {
+    assert(fs.readFileSync(path.join(check,file)).equals(fs.readFileSync(path.join(candidate,file))));
+  }
+} finally { fs.rmSync(check,{recursive:true}); }
 copy(node,path.join(app,"Helpers/node"));
 copy(path.join(official,"LICENSE"),path.join(resources,"Node-LICENSE.txt"));
 const pkg=JSON.parse(fs.readFileSync(path.join(candidate,"package-lock.json")));
