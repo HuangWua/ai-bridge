@@ -1,7 +1,7 @@
 // All apps, shortcuts, runtime files and deployment records are synthetic.
 // No Swift build, native application, launchd job or registration command is started.
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -165,4 +165,28 @@ test("preview has a distinct identity, example resources only and no configured 
   await assert.rejects(verifyBuild(f.root, preview), /身份/u);
   await f.bundle(previewApp, { BridgeNodePath: "/fixture/node" });
   await assert.rejects(verifyBuild(f.root, preview, true), /示例配置/u);
+});
+
+test("DMG 可以只补装缺失的控制台，无需外部注册命令，已有应用不会被替换", async t => {
+  const f = await fixture(t);
+  const options = { requireMissing: true, register: undefined };
+  const { app, link } = await f.install(options);
+  const first = await lstat(app);
+  assert.ok(first.isDirectory());
+  assert.equal(await readlink(link), app);
+  await assert.rejects(f.install(options), /已有控制台/);
+  assert.equal((await lstat(app)).ino, first.ino);
+  assert.deepEqual(await readdir(f.applications), [controlApp]);
+});
+
+test("DMG 创建桌面快捷方式被拒绝时，应用程序目录中的控制台仍然可用", async t => {
+  const f = await fixture(t);
+  await chmod(f.desktop, 0o500);
+  try {
+    const { app } = await f.install({ requireMissing: true, register: undefined });
+    assert.ok((await lstat(app)).isDirectory());
+    if (process.getuid() !== 0) assert.deepEqual(await readdir(f.desktop), []);
+  } finally {
+    await chmod(f.desktop, 0o700);
+  }
 });

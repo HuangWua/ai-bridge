@@ -1,14 +1,16 @@
 // Build against a clean release checkout after npm ci, npm run build and
 // node scripts/build-control-app.mjs --config "$PWD/.build/isolated/config.json".
-// Arguments: source checkout, extracted official Node arm64 directory, empty output directory.
+// Arguments: source checkout, extracted official Node arm64 directory, empty output directory,
+// directory containing the official 4.2.6 and 4.2.8 DMGs (build-time only).
 import {execFileSync as exec} from "node:child_process";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
 import fs from "node:fs";
 import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
-const [src,official,out]=process.argv.slice(2).map(v=>path.resolve(v));
+const [src,official,out,priorReleases]=process.argv.slice(2).map(v=>path.resolve(v));
 const here=import.meta.dirname;
+assert(priorReleases, "请指定存放已发布的 4.2.6 和 4.2.8 安装包的目录");
 const {version}=JSON.parse(fs.readFileSync(path.join(src,"package.json"),"utf8"));
 assert.match(version,/^\d+\.\d+\.\d+$/u);
 const label="AI Bridge "+version;
@@ -49,6 +51,32 @@ const swift=(files,dest)=>{
  exec("/usr/bin/xcrun",["swiftc","-target","arm64-apple-macosx14.0","-parse-as-library","-O","-framework","SwiftUI","-framework","AppKit",...files,"-o",dest],{stdio:"inherit"});
 };
 swift(fs.readdirSync(path.join(src,"control-app")).filter(n=>n.endsWith(".swift")).sort().map(n=>path.join(src,"control-app",n)),path.join(ctl,"MacOS/BridgeControlApp"));
+// Extract only the matching controller from each published DMG. Do not package
+// any earlier service or execute the old installer. The mounted media are read-only.
+for (const [previous, expected] of [
+  ["4.2.6", "51d2c73c5f07c4e52b88467d2e309b213c50cb234d98f119ae5964aa096210ba"],
+  ["4.2.8", "66b220bf9724f7039661a230ae499dca6aea157e19b8bb4f199067df3e269076"],
+]) {
+  const media=path.join(priorReleases, `AI-Bridge-${previous}-macOS-arm64.dmg`);
+  assert.equal(createHash("sha256").update(fs.readFileSync(media)).digest("hex"),expected);
+  const mount=fs.mkdtempSync(path.join(out,"prior-"));
+  exec("/usr/bin/hdiutil",["attach","-readonly","-nobrowse","-noautoopen","-mountpoint",mount,media]);
+  try {
+    const installer=path.join(mount,"安装 AI Bridge.app");
+    await verifySignature(installer);
+    exec("/usr/bin/cmp",["-s",node,path.join(installer,"Contents/Helpers/node")]);
+    const destination=path.join(candidate,"controllers",previous);
+    fs.mkdirSync(destination,{recursive:true});
+    exec("/usr/bin/tar",["-xzf",path.join(installer,"Contents/Resources/Bridge.tar.gz"),"-C",destination,
+      "./AI Bridge.app","./controller.json","./ConsoleRead.mjs","./digest"]);
+    const prior=JSON.parse(fs.readFileSync(path.join(destination,"controller.json"),"utf8"));
+    assert.equal(prior.CFBundleShortVersionString,previous);
+    assert.match(fs.readFileSync(path.join(destination,"digest"),"utf8"),/^[0-9a-f]{64}$/u);
+  } finally {
+    exec("/usr/bin/hdiutil",["detach",mount]);
+    fs.rmdirSync(mount);
+  }
+}
 const tar=path.join(resources,"Bridge.tar.gz");
 exec("/usr/bin/tar",["-czf",tar,"-C",candidate,"."],{env:{...process.env,COPYFILE_DISABLE:"1"}});
 copy(node,path.join(app,"Helpers/node"));

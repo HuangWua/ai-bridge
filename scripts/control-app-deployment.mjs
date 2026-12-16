@@ -46,7 +46,7 @@ async function moveAside(app, kind) {
 
 // The registration and signature operations are supplied by the macOS installer.
 // Tests exercise the same file transaction without registering anything with LaunchServices.
-export async function replaceControlApp({ home, source, name = controlApp, verify, register }) {
+export async function replaceControlApp({ home, source, name = controlApp, verify, register, requireMissing = false }) {
   const destination = location(home, name);
   const directory = path.dirname(destination.app);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -60,21 +60,28 @@ export async function replaceControlApp({ home, source, name = controlApp, verif
     await controlInfo(staged, name);
     await verify(staged);
     previous = await existingControlApp(home);
+    if (previous && requireMissing) throw new Error("已有控制台，未覆盖原应用");
     if (previous) backup = await moveAside(previous.app, "backup");
     if (await stat(destination.app)) throw new Error("应用目录已变化，未覆盖同名项目");
     const identity = await lstat(staged);
     await rename(staged, destination.app);
     installed = identity;
-    const desktop = await stat(path.dirname(destination.link));
-    let shortcutResult = "桌面目录不可用，未创建快捷入口";
-    if (desktop?.isDirectory()) {
-      if (!await stat(destination.link)) {
-        await symlink(destination.app, destination.link);
-        createdLink = true;
+    // A denied Desktop shortcut must not remove a verified, newly installed
+    // app. The DMG opens its absolute URL via NSWorkspace on user request.
+    let desktop, shortcutResult = "桌面目录不可用，未创建快捷入口";
+    try {
+      desktop = await stat(path.dirname(destination.link));
+      if (desktop?.isDirectory()) {
+        if (!await stat(destination.link)) {
+          await symlink(destination.app, destination.link);
+          createdLink = true;
+        }
+        shortcutResult = await ownedLink(destination) ? "桌面入口：" + destination.link : "保留桌面已有同名项目，未创建新入口";
       }
-      shortcutResult = await ownedLink(destination) ? "桌面入口：" + destination.link : "保留桌面已有同名项目，未创建新入口";
+    } catch (error) {
+      if (!requireMissing || !["EPERM", "EACCES", "EROFS", "EEXIST"].includes(error.code)) throw error;
     }
-    await register(destination.app);
+    if (register) await register(destination.app);
     if (previous && previous.name !== name && desktop?.isDirectory() && await ownedLink(previous)) await unlink(previous.link);
     return { ...destination, backup, shortcutResult, previousDigest: previous?.info.BridgeRuntimeDigest, previousVersion: previous?.info.CFBundleShortVersionString ?? null };
   } catch (error) {

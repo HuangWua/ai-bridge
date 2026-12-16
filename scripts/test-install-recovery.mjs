@@ -4,7 +4,7 @@ import { recoverFailedInstall } from "./install-recovery.mjs";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkInstallation, credentialIdentity, initialConfiguration, setupFailure } from "./distribution/first-install.mjs";
+import { checkInstallation, credentialIdentity, initialConfiguration, setupFailure, verifyRepairRecord } from "./distribution/first-install.mjs";
 
 const changed = { mutationStarted: true, runtimeActivationAttempted: true, runtimeActivated: true, newPlistInstalled: true, plistBackup: true, candidateStartAttempted: false };
 function operations(failAt) {
@@ -185,4 +185,57 @@ test("提交时区分已有服务、数据库、应用冲突和凭据写入错�
   assert.equal(setupFailure({ code: "EACCES" }, "STATE"), "ACCESS");
   assert.equal(setupFailure({ code: "ENOSPC" }, "WRITE"), "SPACE");
   assert.equal(setupFailure(Error("private details"), "WRITE"), "WRITE");
+});
+
+test("只有缺少控制台且存在完整安装路径时可检查补装，提交凭据不会转入补装", async t => {
+  const { state, home, current, agent, check, template } = firstInstall(t);
+  initialConfiguration(state, template);
+  const inspect = (existingControlApp = async () => null) => checkInstallation({
+    home, state, current, agent, existingControlApp, allowRepair: true,
+  });
+  if (process.getuid() === 0) { await assert.rejects(inspect(), /ACCOUNT/); return; }
+  mkdirSync(path.join(state, ".runtime"), { mode: 0o700 });
+  writeFileSync(path.join(state, ".runtime/bridge.lock"), "stale", { mode: 0o600 });
+  await assert.rejects(inspect(), /RUNNING/);
+  writeFileSync(agent, "agent", { mode: 0o600 });
+  mkdirSync(current, { recursive: true, mode: 0o700 });
+  await assert.rejects(inspect(), /RUNNING/);
+  writeFileSync(path.join(state, ".runtime/install.json"), "pending-validation", { mode: 0o600 });
+  assert.equal(await inspect(), "repair");
+  await assert.rejects(check(), /RUNNING/);
+  await assert.rejects(inspect(async () => ({})), /EXISTING/);
+  rmSync(agent);
+  symlinkSync(path.join(state, "config.json"), agent);
+  await assert.rejects(inspect(), /RECOVERY/);
+});
+
+test("补装核对同一部署、配置、服务、控制台和初装标记，拒绝缺失或错配的记录", () => {
+  const deployment = "deployment-123-45", digest = "a".repeat(64), version = "4.2.6";
+  const valid = {
+    fence: { operationId: deployment, phase: "COMMITTED", candidateStartAttempted: true,
+      newBootId: "fixture", configDigest: "config", bridgeDigest: "build" },
+    record: { deploymentId: deployment, configRevision: 1, status: "service-ready",
+      components: { service: { digest, version } } },
+    metadata: { name: "wecom-codex-bridge", digest, version }, controllerDigest: digest,
+    marker: "local", installationId: "local", configRevision: 1, configDigest: "config", buildDigest: "build",
+  };
+  verifyRepairRecord(valid);
+  for (const mutate of [
+    p => p.fence.phase = "ACTIVATING", p => p.fence.newBootId = null, p => p.fence.operationId = "../foreign",
+    p => p.record.deploymentId = "deployment-123-46", p => p.record.status = "committed-status-unconfirmed",
+    p => p.record.configRevision++, p => p.configDigest = "different", p => p.buildDigest = "different",
+    p => p.record.components.service.version = "4.2.8", p => p.controllerDigest = "b".repeat(64),
+    p => p.marker = null, p => p.marker = "different", p => p.record.status = "complete",
+    p => p.record.components.service = undefined, p => p.metadata.digest = "another",
+  ]) {
+    const changed = structuredClone(valid);
+    mutate(changed);
+    assert.throws(() => verifyRepairRecord(changed), /RECOVERY|MISMATCH/);
+  }
+  valid.record.status = "complete";
+  valid.marker = null;
+  valid.record.components.controlApp = { version, runtimeDigest: digest };
+  verifyRepairRecord(valid);
+  valid.record.components.controlApp.version = "4.2.8";
+  assert.throws(() => verifyRepairRecord(valid), /MISMATCH/);
 });

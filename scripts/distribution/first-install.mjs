@@ -16,7 +16,7 @@ export function setupFailure(error, phase) {
   return phase;
 }
 
-export async function checkInstallation({ home, state, agent, current, existingControlApp }) {
+export async function checkInstallation({ home, state, agent, current, existingControlApp, allowRepair = false }) {
   if (process.getuid() === 0) stop("ACCOUNT");
   let app;
   try { app = await existingControlApp(home); }
@@ -25,9 +25,34 @@ export async function checkInstallation({ home, state, agent, current, existingC
     stop("APP_CONFLICT");
   }
   if (app) stop("EXISTING");
+  // This is only a candidate for the read-only receipt check. Never fall
+  // through to credential preparation or a service install on a repair path.
+  if (allowRepair && stat(current) && stat(agent) && stat(path.join(state, ".runtime/install.json"))) {
+    privateEntry(state, true, "STATE");
+    privateEntry(current, true, "RECOVERY");
+    privateEntry(agent, false, "RECOVERY");
+    return "repair";
+  }
   if (stat(path.join(state, ".runtime/bridge.lock"))) stop("RUNNING");
   if (stat(agent) || stat(current)) stop("SERVICE_EXISTS");
   if (stat(path.join(state, "bridge.sqlite"))) stop("DATABASE");
+}
+
+export function verifyRepairRecord({ fence, record, metadata, configRevision, configDigest, buildDigest, controllerDigest, marker, installationId }) {
+  if (fence?.phase !== "COMMITTED" || !fence.newBootId || !fence.candidateStartAttempted
+      || !/^deployment-\d+-\d+$/u.test(fence.operationId) || record?.deploymentId !== fence.operationId
+      || !["service-ready", "complete"].includes(record.status)) stop("RECOVERY");
+  const service = record.components?.service;
+  const app = record.components?.controlApp;
+  if (record.configRevision !== configRevision || fence.configDigest !== configDigest
+      || fence.bridgeDigest !== buildDigest || metadata.name !== "wecom-codex-bridge"
+      || service?.version !== metadata.version || service.digest !== metadata.digest
+      || !/^[a-f0-9]{64}$/u.test(controllerDigest) || metadata.digest !== controllerDigest
+      || (marker !== null && marker !== installationId)
+      || (record.status === "service-ready" && (!marker || app))
+      || (record.status === "complete" && (app?.version !== metadata.version || app.runtimeDigest !== metadata.digest))) {
+    stop("MISMATCH");
+  }
 }
 
 function privateEntry(file, directory, reason) {
