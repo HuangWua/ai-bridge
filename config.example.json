@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 10,
+  "revision": 1,
+  "updatedAt": null,
+  "installationId": "personal-mac",
+  "stateDir": "~/Library/Application Support/wecom-codex-bridge",
+  "wecom": {
+    "enabled": true,
+    "credentialsFile": "~/Library/Application Support/wecom-codex-bridge/credentials.json",
+    "botIdEnv": "WECOM_BOT_ID",
+    "botSecretEnv": "WECOM_BOT_SECRET",
+    "allowGroupChats": false,
+    "singleInstance": true,
+    "proactiveSend": false,
+    "inlineMaxBytes": 20480,
+    "streamMaxLifetimeMs": 300000,
+    "fileAckTimeoutMs": 30000,
+    "trustedAttachmentHostSuffixes": [
+      "wework.qpic.cn",
+      "wwcdn.weixin.qq.com",
+      "imunion.weixin.qq.com",
+      "qyapi.weixin.qq.com",
+      "work.weixin.qq.com"
+    ]
+  },
+  "codex": {
+    "requestTimeoutMs": 30000,
+    "turnTimeoutMs": 1800000,
+    "environmentPassthrough": []
+  },
+  "members": {
+    "enabled": false,
+    "model": null,
+    "reasoningEffort": null,
+    "sharing": {
+      "readOnlyRoots": [],
+      "skills": {},
+      "tools": {},
+      "skillRoot": null,
+      "readAttachments": true,
+      "createFiles": true,
+      "publicSearch": false
+    }
+  },
+  "inputBatch": {
+    "enabled": true,
+    "quietWindowMs": 2000,
+    "hardWindowMs": 20000,
+    "mediaWaitMs": 30000,
+    "maxItems": 20
+  },
+  "limits": {
+    "maxConcurrentUsers": 3,
+    "maxQueuedTasks": 5,
+    "maxPromptChars": 20000,
+    "maxAttachmentsPerTask": 5,
+    "maxAttachmentBytes": 20971520,
+    "maxTotalAttachmentBytes": 52428800,
+    "downloadTimeoutMs": 30000,
+    "followUpTtlMs": 86400000,
+    "extractedTextChars": 120000,
+    "maxImagePixels": 25000000,
+    "maxArchiveExpandedBytes": 209715200,
+    "maxArchiveEntries": 10000
+  },
+  "retention": {
+    "attachmentDays": 7,
+    "artifactDays": 14,
+    "redactedLogDays": 14
+  },
+  "logging": {
+    "level": "info",
+    "maxFileMiB": 8,
+    "maxTotalMiB": 200,
+    "diagnosticBundleDays": 7,
+    "wecomCliCapture": true
+  }
+}

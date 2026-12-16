@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>AI Bridge 3.4.2 · 离线界面预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f9;color:#17324d;font:14px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{max-width:1240px;margin:0 auto;padding:28px 30px 42px}header,nav,figcaption{display:flex;flex-wrap:wrap;align-items:center;gap:10px}h1{font-size:23px;margin:0;letter-spacing:-.5px}header span{font-weight:600;color:#596e85}header small{color:#52667a;margin-left:auto}
+nav{margin:20px 0 14px;gap:7px}button,select{border:1px solid #d7e1ee;padding:8px 13px;background:#fff;color:inherit;border-radius:9px;font:inherit;cursor:pointer}button:hover,select:hover{border-color:#476fb1}button[aria-pressed=true]{background:#173a6a;color:white;border-color:transparent}select{margin-left:auto}figure{margin:0}
+img{width:100%;display:block;border-radius:14px;box-shadow:0 10px 35px #16325617}img.compact{max-width:860px;margin:auto}figcaption{margin-top:18px;color:#536881;justify-content:space-between;line-height:1.7}a{color:#2158bb}
+@media(max-width:730px){main{padding:16px}header small{width:100%}select{margin-left:0}nav{gap:5px}button,select{padding:7px 9px}}
+</style>
+<main>
+<header><h1>AI Bridge 3.4.2</h1><span>原生界面预览</span><small>全部为演示数据，页面不会连接企微或调用模型</small></header>
+<nav aria-label="界面">
+<button data-name="overview">运行概览</button><button data-name="engines">Codex 与模型</button>
+<button data-name="capabilities">共享范围</button><button data-name="contexts">会话与存储</button>
+<button data-name="settings">系统设置</button><button data-name="conversation">对话预览</button><button data-name="conversation-input">输入与等待</button><button data-name="conversation-output">回复与长文</button><button data-name="messages">文件发送</button>
+<select id="variant" aria-label="窗口与演示场景">
+<option value="">常规窗口</option><option value="compact">窄窗口</option><option value="empty">概览 · 暂无对话</option>
+<option value="offline">概览 · 服务离线</option><option value="missing">概览 · 额度未知</option>
+</select>
+</nav>
+<figure><img id="screen" src="overview.png" alt="运行概览">
+<figcaption><span id="caption" aria-live="polite"></span><a id="original" href="overview.png">查看原图 ↗</a></figcaption></figure>
+</main>
+<script>
+const notes={
+ overview:'先看服务与队列，再进入全部会话核对任务。账号额度与私聊用量分别展示。',
+ engines:'所有私聊共用模型、推理强度和队列。当前只启用 Codex，运行版本单独维护。',
+ capabilities:'逐项选择只读能力。工具发现与真实业务验证分开显示，应用前仅修改草稿。',
+ contexts:'会话用代号表示。展开后可核对文件占用与到期时间，旧版历史单独查看。',
+ settings:'在这里管理私聊入口、消息样式和服务，配置先预览再应用。',
+ conversation:'合成的私聊场景，同一任务在最新消息下继续。', 'conversation-input':'连续输入、媒体等待、追问与容量。', 'conversation-output':'长正文按完整消息的字节数判定，单条回复时长与任务时限相互独立。', messages:'文件回执单独设置。可以输入整数秒，也可以用加减按钮调整。',
+ empty:'没有任务时显示空队列。尚无耗时样本，平均执行时长留空。',
+ offline:'服务停止后不接收任务，仍可查看既有统计。',
+ missing:'无法确认额度时显示未知，避免误判为额度耗尽。'
+};
+const buttons=[...document.querySelectorAll('button')], variant=document.querySelector('#variant'), shot=document.querySelector('#screen');
+let page='overview';
+const special=()=>!['','compact'].includes(variant.value);
+function render(){
+ const name=special()?variant.value:page+(variant.value?'-compact':'');
+ for(const b of buttons)b.setAttribute('aria-pressed',String(b.dataset.name===page));
+ shot.classList.toggle('compact',variant.value==='compact');
+ shot.alt=buttons.find(b=>b.dataset.name===page).textContent+' · '+variant.selectedOptions[0].textContent;
+ shot.src=name+'.png';
+ document.querySelector('#original').href=shot.src;
+ document.querySelector('#caption').textContent=notes[special()?name:page];
+}
+for(const b of buttons)b.onclick=()=>{page=b.dataset.name;if(special())variant.value='';render()};
+variant.onchange=()=>{if(special())page='overview';render()};render();
+</script>
+</html>

@@ -1,0 +1,21 @@
+node_modules/
+dist/
+coverage/
+.build/
+.local-test-results/
+.env
+config.json
+credentials.json
+*.credentials.json
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+.runtime/
+state/
+.workbuddy/
+
+# Private code-only runtime validation staging
+runtime-validation-kit/
+.runtime-validation-kit-*/

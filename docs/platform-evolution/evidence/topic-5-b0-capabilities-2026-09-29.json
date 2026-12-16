@@ -1,0 +1,368 @@
+{
+  "schemaVersion": 1,
+  "observedAt": "2026-09-29",
+  "sources": [
+    {
+      "id": "S-CN",
+      "url": "https://open.workbuddy.cn/docs/openapi",
+      "observedAt": "2026-09-29",
+      "revision": null,
+      "appliesTo": "both"
+    },
+    {
+      "id": "S-EN",
+      "url": "https://open.workbuddy.cn/en/docs/openapi",
+      "observedAt": "2026-09-29",
+      "revision": null,
+      "appliesTo": "both"
+    },
+    {
+      "id": "S-APP",
+      "url": "https://open.workbuddy.cn/docs/third-party-app",
+      "observedAt": "2026-09-29",
+      "revision": null,
+      "appliesTo": "both"
+    }
+  ],
+  "profiles": [
+    {
+      "profile": "local-assistant",
+      "providerVersion": null,
+      "features": {
+        "conversation": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L04"
+          ]
+        },
+        "turn": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L04",
+            "L06"
+          ]
+        },
+        "turnInspection": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L05",
+            "L06"
+          ]
+        },
+        "interruption": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L07"
+          ]
+        },
+        "approvals": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L08"
+          ]
+        },
+        "userInput": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L08"
+          ]
+        },
+        "subscriptionRelease": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L06",
+            "L07"
+          ]
+        },
+        "readOnlySandbox": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "singleAgentEnforcement": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "modelSelection": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L10"
+          ]
+        },
+        "skills": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L10"
+          ]
+        },
+        "writeSandbox": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "networkPolicy": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "mcp": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "plugins": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L09"
+          ]
+        },
+        "images": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "L11"
+          ]
+        }
+      }
+    },
+    {
+      "profile": "cloud-acp",
+      "providerVersion": null,
+      "features": {
+        "conversation": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C01",
+            "C02",
+            "C03"
+          ]
+        },
+        "turn": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C01",
+            "C03"
+          ]
+        },
+        "turnInspection": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C03",
+            "C04"
+          ]
+        },
+        "interruption": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C05"
+          ]
+        },
+        "approvals": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C06"
+          ]
+        },
+        "userInput": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C06"
+          ]
+        },
+        "subscriptionRelease": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C04"
+          ]
+        },
+        "readOnlySandbox": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "singleAgentEnforcement": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "modelSelection": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C08"
+          ]
+        },
+        "skills": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C08"
+          ]
+        },
+        "writeSandbox": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "networkPolicy": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "mcp": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "plugins": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C07"
+          ]
+        },
+        "images": {
+          "state": "unknown",
+          "sourceIds": [
+            "S-CN",
+            "S-EN"
+          ],
+          "questionIds": [
+            "C08"
+          ]
+        }
+      }
+    }
+  ]
+}

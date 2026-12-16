@@ -1,0 +1,386 @@
+import { canonicalDigest } from "../../src/config/canonical.js";
+import assert from "node:assert/strict";
+import { chmod, lstat, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { ConfigManager, type ConfigServiceLifecycle } from "../../src/config/manager.js";
+import type { CapabilityInventorySnapshot } from "../../src/config/inventory.js";
+import { BridgeDatabase } from "../../src/storage/database.js";
+import { InstanceLock } from "../../src/runtime/single-instance.js";
+import { testConfig } from "../helpers.js";
+
+class FakeLifecycle implements ConfigServiceLifecycle {
+  restarts = 0;
+  readonly healthDigests: Array<string | undefined> = [];
+
+  constructor(readonly running: boolean, private readonly failHealth = false) {}
+
+  async isRunning(): Promise<boolean> { return this.running; }
+  async restart(): Promise<void> { this.restarts += 1; }
+  async healthCheck(expectedConfigDigest?: string): Promise<void> {
+    this.healthDigests.push(expectedConfigDigest);
+    if (this.failHealth) throw new Error("simulated health failure");
+  }
+}
+
+async function fixture() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "bridge-config-manager-"));
+  const project = path.join(directory, "project");
+  const state = path.join(directory, "state");
+  const configPath = path.join(directory, "config.json");
+  await mkdir(project, { mode: 0o700 });
+  const config = testConfig(project, state);
+  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  await chmod(configPath, 0o600);
+  return { directory, project, state, configPath, config };
+}
+
+test("人数可独立预览、应用与恢复，不修改共享清单或已有 V10 文件摘要", async t => {
+  const env = await fixture();
+  t.after(() => rm(env.directory, { recursive: true, force: true }));
+  const manager = new ConfigManager(env.configPath);
+  const base = await manager.snapshot();
+  assert.equal(base.digest, canonicalDigest(env.config));
+  const draft = structuredClone(base.config);
+  draft.limits.maxConcurrentUsers = 3;
+  assert.deepEqual((await manager.preview(draft, 1, base.digest)).changes, []);
+  draft.limits.maxConcurrentUsers = 2;
+  const preview = await manager.preview(draft, 1, base.digest);
+  assert.deepEqual(preview.changes, [{ path: "/limits/maxConcurrentUsers", before: 3, after: 2, risk: "low" }]);
+  await manager.apply(draft, 1, base.digest, preview.changeDigest);
+  const applied = await manager.snapshot();
+  assert.deepEqual(applied.config.limits, draft.limits);
+  assert.deepEqual(applied.config.members, base.config.members);
+  const restored = structuredClone(applied.config);
+  delete restored.limits.maxConcurrentUsers;
+  const reset = await manager.preview(restored, applied.config.revision, applied.digest);
+  assert.deepEqual(reset.changes, [{ path: "/limits/maxConcurrentUsers", before: 2, after: 3, risk: "low" }]);
+});
+
+test("config apply is revisioned, audited, backed up and service-aware", async () => {
+  const env = await fixture();
+  const lifecycle = new FakeLifecycle(true);
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => {} });
+  try {
+    const snapshot = await manager.snapshot();
+    const draft = structuredClone(snapshot.config);
+    draft.members.model = "Bridge workspace";
+    const preview = await manager.preview(draft, snapshot.config.revision, snapshot.digest);
+    assert.equal(preview.nextRevision, 2);
+    assert.deepEqual(preview.changes.map((change) => change.path), ["/members/model"]);
+
+    const result = await manager.apply(draft, snapshot.config.revision, snapshot.digest);
+    assert.equal(result.applied, true);
+    assert.equal(result.serviceRestarted, true);
+    assert.equal(lifecycle.restarts, 1);
+    assert.deepEqual(lifecycle.healthDigests, [(await manager.snapshot()).digest]);
+    assert.equal((await manager.snapshot()).config.revision, 2);
+    assert.equal((await manager.snapshot()).config.members.model, "Bridge workspace");
+    assert.equal((await lstat(env.configPath)).mode & 0o777, 0o600);
+    assert.deepEqual((await manager.history()).map((entry) => entry.revision), [1]);
+
+    const database = new BridgeDatabase(path.join(env.state, "bridge.sqlite"));
+    try {
+      database.initialize();
+      const events = database.db.prepare("SELECT event_type FROM audit_events ORDER BY id").all() as Array<{ event_type: string }>;
+      assert.deepEqual(events.map((event) => event.event_type), ["config.apply.started", "config.applied"]);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(env.directory, { recursive: true, force: true });
+  }
+});
+
+test("config apply rejects stale snapshots and active task state", async () => {
+  const env = await fixture();
+  const manager = new ConfigManager(env.configPath);
+  try {
+    const snapshot = await manager.snapshot();
+    const draft = structuredClone(snapshot.config);
+    draft.members.model = "Stale test";
+    await assert.rejects(manager.preview(draft, snapshot.config.revision, "wrong-digest"), /刷新后重新确认/);
+
+    const database = new BridgeDatabase(path.join(env.state, "bridge.sqlite"));
+    const timestamp = new Date().toISOString();
+    try {
+      database.initialize();
+      database.createSession({
+        id: "S-CONFIG", sessionKey: "config", installationId: "test-installation", botId: "bot", senderId: "user-1",
+        channelKey: "user-1", projectAlias: "test", sessionAlias: "default", codexThreadId: null, selectedSkill: null, selectedSkillPluginId: null,
+        selectedModel: null, selectedReasoningEffort: null, createdAt: timestamp, updatedAt: timestamp,
+      });
+      database.createTask({
+        id: "T-CONFIG", sessionId: "S-CONFIG", senderId: "user-1", projectAlias: "test", prompt: "queued",
+        mode: "analyze", status: "QUEUED", phase: "queued", codexThreadId: null, codexTurnId: null,
+        model: null, reasoningEffort: null, configRevision: 1, policyDigest: "policy", worktreePath: null,
+        worktreeBaseCommit: null, resultText: null, errorText: null, deliveryStatus: "NOT_STARTED",
+        createdAt: timestamp, updatedAt: timestamp, startedAt: null, finishedAt: null,
+      });
+    } finally {
+      database.close();
+    }
+    await assert.rejects(manager.apply(draft, snapshot.config.revision, snapshot.digest), /排队任务/);
+    assert.equal((await manager.snapshot()).config.revision, 1);
+  } finally {
+    await rm(env.directory, { recursive: true, force: true });
+  }
+});
+
+for (const changedBoot of [false, true]) {
+  test(`failed idle recheck resumes only the paused boot (changed=${changedBoot})`, async t => {
+    const env = await fixture(), lifecycle = new FakeLifecycle(true);
+    t.after(() => rm(env.directory, { recursive: true, force: true }));
+    let boot = await InstanceLock.acquire(env.state, env.configPath);
+    const actions: string[] = [];
+    const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async (operation, action) => {
+      actions.push(action + "-" + operation);
+      if (action === "PAUSE") {
+        // The second read cannot prove idleness. Do not migrate or repair the incomplete database.
+        await writeFile(path.join(env.state, "bridge.sqlite"), "", { mode: 0o600 });
+        if (changedBoot) {
+          await boot.release();
+          boot = await InstanceLock.acquire(env.state, env.configPath);
+        }
+      }
+    } });
+    const original = await readFile(env.configPath, "utf8");
+    const snapshot = await manager.snapshot(), draft = structuredClone(snapshot.config);
+    draft.limits.maxQueuedTasks = 7;
+    await assert.rejects(manager.apply(draft, snapshot.config.revision, snapshot.digest), /暂停后复核空闲状态.*原配置未改动/);
+    assert.equal(await readFile(env.configPath, "utf8"), original);
+    assert.equal(lifecycle.restarts, 0);
+    assert.match(actions[0]!, /^PAUSE-/u);
+    assert.deepEqual(actions.slice(1), changedBoot ? [] : [actions[0]!.replace("PAUSE-", "RESUME-")]);
+  });
+}
+
+test("runtime preflight blocks config before backups, maintenance and restart", async () => {
+  const env = await fixture(), lifecycle = new FakeLifecycle(true);
+  let pauses = 0, preflights = 0;
+  const original = await readFile(env.configPath, "utf8");
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => { pauses++; },
+    runtimePreflight: async candidate => {
+      preflights++;
+      assert.equal(candidate.members.model, "Candidate");
+      assert.equal(await readFile(env.configPath, "utf8"), original);
+      throw new Error("CLI_SIGNATURE");
+    } });
+  try {
+    const snapshot = await manager.snapshot(), draft = structuredClone(snapshot.config);
+    draft.members.model = "Candidate";
+    await assert.rejects(manager.apply(draft, snapshot.config.revision, snapshot.digest), /预检未通过.*原配置未改动.*CLI_SIGNATURE/);
+    assert.equal(await readFile(env.configPath, "utf8"), original);
+    assert.deepEqual(await manager.history(), []);
+    assert.equal(preflights, 1); assert.equal(pauses, 0); assert.equal(lifecycle.restarts, 0);
+  } finally { await rm(env.directory, { recursive: true, force: true }); }
+});
+
+test("config failure reports unconfirmed service recovery while restoring exact config", async () => {
+  const env = await fixture(), lifecycle = new FakeLifecycle(true, true);
+  const original = await readFile(env.configPath, "utf8");
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => {} });
+  try {
+    const snapshot = await manager.snapshot(), draft = structuredClone(snapshot.config);
+    draft.members.model = "Health failure";
+    await assert.rejects(manager.apply(draft, snapshot.config.revision, snapshot.digest), /检查服务就绪.*已恢复上一修订，服务恢复未确认/);
+    assert.equal(await readFile(env.configPath, "utf8"), original);
+  } finally { await rm(env.directory, { recursive: true, force: true }); }
+});
+
+for (const recoveryStage of ["重启服务", "检查服务就绪", null]) {
+  test(`restart timeout preserves the original failure and audits recovery (${recoveryStage ?? "success"})`, async t => {
+    const env = await fixture();
+    t.after(() => rm(env.directory, { recursive: true, force: true }));
+    let restarts = 0;
+    const healthDigests: Array<string | undefined> = [];
+    const manager = new ConfigManager(env.configPath, {
+      maintenance: async () => {},
+      lifecycle: {
+        async isRunning() { return true; },
+        async restart() {
+          if (++restarts === 1) throw new Error("candidate timeout token=private-one");
+          if (recoveryStage === "重启服务") throw new Error("restart failed token=private-two");
+        },
+        async healthCheck(digest) {
+          healthDigests.push(digest);
+          if (recoveryStage === "检查服务就绪") throw new Error("health failed token=private-three");
+        },
+      },
+    });
+    const snapshot = await manager.snapshot(), draft = structuredClone(snapshot.config);
+    draft.members.model = "Candidate";
+    await assert.rejects(manager.apply(draft, snapshot.config.revision, snapshot.digest), /重启服务.*candidate timeout/u);
+    assert.equal(restarts, 2);
+    assert.deepEqual(healthDigests, recoveryStage === "重启服务" ? [] : [snapshot.digest]);
+    assert.equal((await manager.snapshot()).digest, snapshot.digest);
+    const database = new BridgeDatabase(path.join(env.state, "bridge.sqlite"));
+    try {
+      const row = database.db.prepare("SELECT detail_json FROM audit_events WHERE event_type='config.rolled_back_after_failure'").get();
+      assert.ok(row && typeof row.detail_json === "string");
+      assert.doesNotMatch(row.detail_json, /private-/u);
+      const audit = JSON.parse(row.detail_json);
+      assert.equal(audit.stage, "重启服务");
+      assert.equal(audit.reason, "candidate timeout token=[REDACTED]");
+      assert.equal(audit.restoredService, recoveryStage === null);
+      assert.equal(audit.recoveryStage, recoveryStage ?? undefined);
+      assert.equal(audit.recoveryReason, recoveryStage === null ? undefined
+        : recoveryStage === "重启服务" ? "restart failed token=[REDACTED]" : "health failed token=[REDACTED]");
+    } finally { database.close(); }
+  });
+}
+
+test("config apply restores the previous document when restart health fails", async () => {
+  const env = await fixture();
+  const original = await readFile(env.configPath, "utf8");
+  const lifecycle = new FakeLifecycle(true, true);
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => {} });
+  try {
+    const snapshot = await manager.snapshot();
+    const draft = structuredClone(snapshot.config);
+    draft.members.model = "Should roll back";
+    await assert.rejects(
+      manager.apply(draft, snapshot.config.revision, snapshot.digest),
+      /已恢复上一修订.*simulated health failure/,
+    );
+    assert.equal(await readFile(env.configPath, "utf8"), original);
+    assert.equal((await manager.snapshot()).config.revision, 1);
+    assert.equal(lifecycle.restarts, 2);
+    assert.equal(lifecycle.healthDigests.length, 2);
+    assert.notEqual(lifecycle.healthDigests[0], snapshot.digest);
+    assert.equal(lifecycle.healthDigests[1], snapshot.digest);
+  } finally {
+    await rm(env.directory, { recursive: true, force: true });
+  }
+});
+
+test("rollback restores a backup as a new monotonic revision", async () => {
+  const env = await fixture();
+  const manager = new ConfigManager(env.configPath);
+  try {
+    const first = await manager.snapshot();
+    const draft = structuredClone(first.config);
+    draft.members.model = "Revision two";
+    await manager.apply(draft, first.config.revision, first.digest);
+
+    const second = await manager.snapshot();
+    const result = await manager.rollback(1, second.config.revision, second.digest);
+    assert.equal(result.applied, true);
+    assert.equal(result.candidate.revision, 3);
+    const restored = await manager.snapshot();
+    assert.equal(restored.config.revision, 3);
+    assert.equal(restored.config.members.model, null);
+  } finally {
+    await rm(env.directory, { recursive: true, force: true });
+  }
+});
+
+test("选择必须匹配当前来源和定义，应用时再次检查，来源离线仍可撤销", async t => {
+  const env = await fixture();
+  t.after(() => rm(env.directory, { recursive: true, force: true }));
+  const key = "team/a", pin = "a".repeat(64);
+  let drift = false, scans = 0;
+  const manager = new ConfigManager(env.configPath, { inventory: async draft => {
+    scans++;
+    const result: CapabilityInventorySnapshot = {
+      capturedAt: new Date().toISOString(), sourceRevision: draft.revision, sourceDigest: canonicalDigest(draft), warnings: [],
+      items: [{ key, source: "team", name: "a", pin, kind: "skills", selected: true, pluginId: null,
+        status: drift ? "来源已变更" : "已核实", route: "native", requires: [], verified: !drift }],
+    };
+    return result;
+  } });
+  const base = await manager.snapshot();
+  const draft = structuredClone(base.config);
+  draft.members.sharing.skills = { [key]: pin };
+  const preview = await manager.preview(draft, 1, base.digest);
+  assert.equal(preview.changes[0]?.risk, "high");
+  assert.equal(preview.changes[0]?.path, "/members/sharing/skills/team~1a");
+  drift = true;
+  await assert.rejects(manager.apply(draft, 1, base.digest, preview.changeDigest), /来源已变更/);
+  assert.equal((await manager.snapshot()).config.revision, 1);
+  drift = false;
+  await manager.apply(draft, 1, base.digest, preview.changeDigest);
+  const current = await manager.snapshot();
+  const empty = structuredClone(current.config);
+  empty.members.sharing.skills = {};
+  drift = true;
+  const before = scans;
+  await manager.apply(empty, 2, current.digest);
+  assert.equal(scans, before);
+  assert.deepEqual((await manager.snapshot()).config.members.sharing.skills, {});
+});
+
+test("no-op and inventory-independent changes avoid discovery but preserve apply guards", async () => {
+  const env = await fixture();
+  let scans = 0;
+  const lifecycle = new FakeLifecycle(true);
+  env.config.members.sharing.skills = { "user/local-query": "1".repeat(64) };
+  await writeFile(env.configPath, JSON.stringify(env.config), { mode: 0o600 });
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => {}, inventory: async () => {
+    scans += 1;
+    throw new Error("discovery unavailable");
+  } });
+  try {
+    const base = await manager.snapshot();
+    assert.equal((await manager.preview(base.config, 1, base.digest)).changes.length, 0);
+    assert.equal((await manager.apply(base.config, 1, base.digest)).applied, false);
+    const draft = structuredClone(base.config);
+    draft.wecom.fileAckTimeoutMs = 45_000;
+    draft.members.model = "new display name";
+    const preview = await manager.preview(draft, 1, base.digest);
+    await assert.rejects(manager.apply(draft, 1, base.digest, "incorrect-preview"), /预览不一致/);
+    assert.equal((await manager.apply(draft, 1, base.digest, preview.changeDigest)).applied, true);
+    assert.equal(scans, 0);
+    assert.equal(lifecycle.restarts, 1);
+    assert.deepEqual(lifecycle.healthDigests, [(await manager.snapshot()).digest]);
+    await assert.rejects(manager.preview(draft, 1, base.digest), /刷新后重新确认/);
+
+    const fresh = await manager.snapshot();
+    for (const mutate of [
+      (config: typeof fresh.config) => { config.members.sharing.tools["source/status"] = "3".repeat(64); },
+      (config: typeof fresh.config) => { config.members.sharing.skills["user/new"] = "2".repeat(64); },
+    ]) {
+      const candidate = structuredClone(fresh.config);
+      mutate(candidate);
+      await assert.rejects(manager.preview(candidate, fresh.config.revision, fresh.digest), /discovery unavailable/);
+    }
+    assert.equal(scans, 2);
+
+    const deliveryDraft = structuredClone(fresh.config);
+    deliveryDraft.wecom.proactiveSend = true;
+    const deliveryPreview = await manager.preview(deliveryDraft, fresh.config.revision, fresh.digest);
+    assert.equal(deliveryPreview.changes.find((change) => change.path === "/wecom/proactiveSend")?.risk, "high");
+    assert.deepEqual(deliveryPreview.configurationWarnings, []);
+    assert.equal(scans, 2, "独立消息发送不应被无关的 Codex 能力扫描阻断");
+
+    const timingDraft = structuredClone(fresh.config);
+    timingDraft.codex.turnTimeoutMs = 3_600_000;
+    timingDraft.limits.followUpTtlMs = 3_600_000;
+    timingDraft.wecom.fileAckTimeoutMs = 37_000;
+    timingDraft.wecom.inlineMaxBytes = 12_000;
+    timingDraft.wecom.streamMaxLifetimeMs = 261_000;
+    const timingPreview = await manager.preview(timingDraft, fresh.config.revision, fresh.digest);
+    assert.deepEqual(
+      timingPreview.changes.map((change) => change.path).sort(),
+      ["/codex/turnTimeoutMs", "/limits/followUpTtlMs", "/wecom/fileAckTimeoutMs", "/wecom/inlineMaxBytes", "/wecom/streamMaxLifetimeMs"],
+    );
+    assert.equal(scans, 2, "消息时序调整不应被无关的 Codex 能力扫描阻断");
+  } finally { await rm(env.directory, { recursive: true, force: true }); }
+});
+
+test("config preview rejects retired options and permits file ACK edits", async () => {
+  const env = await fixture();
+  const manager = new ConfigManager(env.configPath);
+  try {
+    const snapshot = await manager.snapshot();
+    const draft = structuredClone(snapshot.config);
+    await assert.rejects(manager.preview({ ...draft, wecom: { ...draft.wecom, approvalCards: true } }, snapshot.config.revision, snapshot.digest));
+    await assert.rejects(manager.preview({ ...draft, schemaVersion: 8 }, snapshot.config.revision, snapshot.digest));
+    draft.wecom.fileAckTimeoutMs = 45_000;
+    const preview = await manager.preview(draft, snapshot.config.revision, snapshot.digest);
+    assert.deepEqual(preview.configurationWarnings, []);
+  } finally {
+    await rm(env.directory, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,73 @@
+{
+  "name": "wecom-codex-bridge",
+  "version": "4.2.5",
+  "private": true,
+  "description": "AI Bridge — local-first team assistant for WeCom",
+  "type": "module",
+  "bin": {
+    "wecom-codex-bridge": "./dist/cli.js",
+    "wecom-codex-control": "./dist/control/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "node scripts/prepare-wecom-sdk.mjs && tsc -p tsconfig.json && cp src/compute/file-tools.py dist/compute/file-tools.py",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "node scripts/prepare-wecom-sdk.mjs && tsx --disable-warning=ExperimentalWarning --test --test-concurrency=2 tests/unit/*.test.ts tests/integration/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build && npm run evidence:check",
+    "dev": "node scripts/prepare-wecom-sdk.mjs && tsx --disable-warning=ExperimentalWarning src/cli.ts start",
+    "start": "node --disable-warning=ExperimentalWarning dist/cli.js start",
+    "doctor": "node --disable-warning=ExperimentalWarning dist/cli.js doctor",
+    "status": "node --disable-warning=ExperimentalWarning dist/cli.js status",
+    "stop": "node --disable-warning=ExperimentalWarning dist/cli.js stop",
+    "control": "node --disable-warning=ExperimentalWarning dist/control/cli.js",
+    "service:install": "npm run build && node scripts/install-launchagent.mjs",
+    "service:uninstall": "node scripts/uninstall-launchagent.mjs",
+    "desktop:preview": "node scripts/build-control-app.mjs --demo && node scripts/verify-control-app.mjs --demo",
+    "desktop:gallery": "npm run desktop:preview && node scripts/test-preview-gallery.mjs",
+    "desktop:build": "npm run build && node scripts/build-control-app.mjs",
+    "desktop:test": "node scripts/test-control-app.mjs",
+    "runtime:test": "npm run build && node --test --test-concurrency=2 scripts/test-storage-recovery.mjs scripts/test-engine-binding-migration.mjs scripts/test-control-app-deployment.mjs scripts/test-runtime-bundle.mjs scripts/test-deployment-storage.mjs scripts/test-install-recovery.mjs",
+    "message:check": "node scripts/prepare-wecom-sdk.mjs && node scripts/message-release-check.mjs",
+    "desktop:verify": "node scripts/verify-control-app.mjs",
+    "desktop:install": "npm run build && node scripts/install-control-app.mjs",
+    "desktop:uninstall": "node scripts/uninstall-control-app.mjs",
+    "personal:install": "npm run build && node scripts/install-personal-service.mjs",
+    "personal:uninstall": "node scripts/uninstall-control-app.mjs && node scripts/uninstall-launchagent.mjs",
+    "smoke:codex": "tsx --disable-warning=ExperimentalWarning scripts/smoke-codex.ts",
+    "release:check": "npm run protocol:check && npm run check && npm run desktop:test && npm run runtime:test && npm run desktop:build -- --config .build/release-check/config.json && npm run desktop:verify",
+    "protocol:generate": "node scripts/generate-codex-protocol.mjs",
+    "protocol:check": "node scripts/check-codex-protocol.mjs",
+    "evidence:check": "tsx --disable-warning=ExperimentalWarning scripts/check-workbuddy-evidence.ts",
+    "protocol:check:live": "npm run build && node scripts/check-codex-protocol.mjs --live",
+    "runtime:release:stage": "npm run build && node scripts/stage-codex-release.mjs",
+    "runtime:release:check": "npm run build && node --disable-warning=ExperimentalWarning scripts/check-codex-upgrade.mjs",
+    "runtime:linux:check": "npm run build && node scripts/check-codex-linux-vm.mjs",
+    "runtime:isolation:check": "npm run build && node scripts/check-codex-isolation.mjs",
+    "runtime:cli:prepare": "node --disable-warning=ExperimentalWarning scripts/prepare-cli.mjs",
+    "runtime:install-plan": "node scripts/codex-runtime-install-plan.mjs"
+  },
+  "dependencies": {
+    "@wecom/aibot-node-sdk": "1.0.7",
+    "csv-parse": "7.0.3",
+    "docx": "9.16.2",
+    "fflate": "0.8.3",
+    "file-type": "22.0.2",
+    "mammoth": "1.12.2",
+    "pdf-parse": "2.4.5",
+    "pdfkit": "0.21.0",
+    "pino": "10.3.1",
+    "pptxgenjs": "4.0.1",
+    "quickjs-emscripten": "0.32.0",
+    "saxes": "6.0.0",
+    "write-excel-file": "4.1.1",
+    "zod": "4.6.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.2",
+    "@types/pdfkit": "0.17.7",
+    "tsx": "4.23.13",
+    "typescript": "7.0.2"
+  }
+}

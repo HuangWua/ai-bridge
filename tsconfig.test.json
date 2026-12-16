@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/check-workbuddy-evidence.ts", "scripts/conversation-samples.ts", "scripts/smoke-codex.ts"],
+  "exclude": ["src/generated/codex/**/*.ts"]
+}

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "cliVersion": "codex-cli 0.177.4",
+  "packageDigest": "e1ac28b179b7b5142a28263e17ed028b1acc395974b8ee29da433321abd031f0",
+  "executableDigest": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
+  "typescriptDigest": "025aa3b6c4472fd25aac0fb0fd0fde658666f38620d113ed00fcf362f56bae38",
+  "typescriptFiles": 817,
+  "jsonSchemaDigest": "277086871b7fb4a0ffe8e67abfce3c884bfbe1b022c7a2f33358a2bace7e0ce6",
+  "jsonSchemaFiles": 333,
+  "generationMode": "stable",
+  "contractVersion": "codex-agent/v1",
+  "identityStatus": "isolated-generated-artifacts"
+}
