@@ -9,7 +9,7 @@ import {
   pruneTimestampedBackups,
   updateDeploymentManifest,
 } from "./deployment-storage.mjs";
-import { reviewedConfigPath, installPreparedComponents, recordReadyService, waitForMaintenanceReady, waitForServiceReady } from "./service-deployment.mjs";
+import { pruneCompletedDeployment, reviewedConfigPath, installPreparedComponents, recordReadyService, waitForMaintenanceReady, waitForServiceReady } from "./service-deployment.mjs";
 
 function statusClock() {
   let time = 0;
@@ -125,11 +125,26 @@ test("an unrecorded service commit preserves recovery files and cannot report se
 
   await rm(receipt, { recursive: true });
   const result = await recordReadyService(params);
-  assert.deepEqual(result, { manifestPath: receipt, runtimePruned: 1, launchAgentPruned: 1 });
+  assert.equal(result, receipt);
   const manifest = JSON.parse(await readFile(receipt, "utf8"));
   assert.equal(manifest.status, "service-ready");
   assert.equal(manifest.configRevision, 51);
   assert.deepEqual(manifest.components.service, service);
+  await assert.rejects(pruneCompletedDeployment({ stateDir, launchAgents, manifest }));
+  assert.equal((await readdir(runtime)).length, 3);
+  assert.equal((await readdir(launchAgents)).length, 3);
+  const configs = path.join(stateDir, "config-backups");
+  await mkdir(configs);
+  manifest.components.service.priorConfig = "prior-release-" + "a".repeat(64) + ".json";
+  for (const name of [manifest.components.service.priorConfig, "prior-release-" + "b".repeat(64) + ".json", "config-r1.json"]) {
+    await writeFile(path.join(configs, name), "fixture");
+  }
+  manifest.status = "complete";
+  manifest.components.controlApp = {runtimeDigest: service.digest};
+  await pruneCompletedDeployment({ stateDir, launchAgents, manifest });
+  assert.deepEqual((await readdir(configs)).sort(), ["config-r1.json", manifest.components.service.priorConfig]);
+  assert.deepEqual(await readdir(runtime), ["backup-3"]);
+  assert.deepEqual(await readdir(launchAgents), ["com.openai.wecom-codex-bridge.plist.backup-3"]);
   assert.equal((await readdir(records)).length, 10);
 });
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { bundledReader, conversationSamples, controlApp, controlBundleId, controlInfo, controlName,
   previewApp, previewBundleId, previewName, releaseVersion } from "./control-app-bundle.mjs";
-import { runtimeBundleDigest, runtimeLayout } from "./runtime-bundle.mjs";
+import { productionRuntimeDigest, runtimeLayout } from "./runtime-bundle.mjs";
 
 const execFileAsync = promisify(execFile);
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -94,7 +94,7 @@ async function runtimeSettings() {
   if (helperPath !== candidateHelper && helperPath !== runtimeLayout(stateDir).controlHelperPath) {
     throw new Error("控制助手应为当前开发构建或安装目录中的固定入口");
   }
-  return { configPath, helperPath, stateDir, maxFileMiB, digest: (await runtimeBundleDigest(projectRoot)).sha256 };
+  return { configPath, helperPath, stateDir, maxFileMiB, digest: (await productionRuntimeDigest(projectRoot)).sha256 };
 }
 
 if (process.platform !== "darwin") throw new Error("原生控制台仅支持 macOS");

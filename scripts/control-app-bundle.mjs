@@ -3,7 +3,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { runtimeBundleDigest, runtimeLayout } from "./runtime-bundle.mjs";
+import { productionRuntimeDigest, runtimeBundleDigest, runtimeLayout } from "./runtime-bundle.mjs";
 
 const run = promisify(execFile);
 export const controlName = "AI Bridge";
@@ -94,7 +94,7 @@ export async function verifyBuild(root, application, demo = false) {
       || ![helper, runtimeLayout(info.BridgeStateDir).controlHelperPath].includes(info.BridgeControlHelperPath)
       || !serviceVersion.includes('export const BRIDGE_VERSION = "' + version + '"')
       || await readFile(path.join(resources, "ConsoleRead.mjs"), "utf8") !== expected
-      || info.BridgeRuntimeDigest !== (await runtimeBundleDigest(root)).sha256) throw new Error("控制台与候选运行包不匹配");
+      || info.BridgeRuntimeDigest !== (await productionRuntimeDigest(root)).sha256) throw new Error("控制台与候选运行包不匹配");
   }
   return info;
 }

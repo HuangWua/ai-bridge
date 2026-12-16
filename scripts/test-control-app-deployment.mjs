@@ -35,6 +35,7 @@ async function fixture(t) {
   for (const file of ["src/version.ts", "dist/version.js"]) {
     await put(path.join(root, file), 'export const BRIDGE_VERSION = "' + version + '";');
   }
+  await put(path.join(root, "dist/compute/file-tools.py"), "pass");
   await put(path.join(root, "dist/control/cli.js"), "fixture-helper");
   await put(path.join(root, "dist/cli.js"), "fixture-service");
   await put(path.join(root, "control-app/ConsoleRead.mjs"), reader);
@@ -144,12 +145,12 @@ test("control helper, release revision and service digest must match before app 
   assert.deepEqual(await readdir(f.applications), [legacyApp]);
 });
 
-test("retention preserves the migration backup and never deletes an unidentified directory", async t => {
+test("retention keeps one matched app across migrations and never deletes an unidentified directory", async t => {
   const f = await fixture(t);
   await f.oldInstall();
   const { backup } = await f.install();
   for (let index = 0; index < 3; index++) await f.install();
-  assert.equal((await pruneControlBackups(f.home)).removed.length, 1);
+  assert.equal((await pruneControlBackups(f.home, path.basename(backup))).removed.length, 3);
   assert.ok((await lstat(backup)).isDirectory());
   const other = path.join(f.applications, controlApp + ".backup-1");
   await mkdir(other);

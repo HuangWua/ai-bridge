@@ -746,7 +746,7 @@ private struct ChangesView: View {
     }
 
     private var historyCard: some View {
-        SectionCard(title: "配置历史", subtitle: "本机最多保留 20 份配置备份", accent: AppPalette.purple) {
+        SectionCard(title: "配置历史", subtitle: "保留上一次成功变更前的配置", accent: AppPalette.purple) {
             if store.history.isEmpty { Text("暂无历史修订。完成首次变更后会生成备份。").foregroundStyle(AppPalette.slate) }
             ForEach(store.history) { entry in
                 HStack {

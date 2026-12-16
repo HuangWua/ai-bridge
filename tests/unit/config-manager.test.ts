@@ -271,6 +271,7 @@ test("rollback restores a backup as a new monotonic revision", async () => {
     const restored = await manager.snapshot();
     assert.equal(restored.config.revision, 3);
     assert.equal(restored.config.members.model, null);
+    assert.deepEqual((await manager.history()).map(entry => entry.revision), [2]);
   } finally {
     await rm(env.directory, { recursive: true, force: true });
   }

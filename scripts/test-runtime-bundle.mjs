@@ -8,6 +8,8 @@ import {
   activateRuntimeBundle,
   discardStagingBundle,
   pruneRuntimeBackups,
+  productionRuntimeDigest,
+  runtimeBundleDigest,
   restoreRuntimeBundle,
   runtimeBundleMatchesCurrent,
   runtimeLayout,
@@ -26,12 +28,14 @@ async function fixture() {
   const stateDir = path.join(directory, "state");
   await mkdir(path.join(projectRoot, "dist", "control"), { recursive: true });
   await mkdir(path.join(projectRoot, "node_modules", "fixture-package"), { recursive: true });
+  await mkdir(path.join(projectRoot, "dist/compute"));
+  await writeFile(path.join(projectRoot, "dist/compute/file-tools.py"), "pass");
   await mkdir(stateDir, { mode: 0o700 });
   await writeFile(path.join(projectRoot, "dist", "cli.js"), "export {};\n");
   await writeFile(path.join(projectRoot, "dist", "control", "cli.js"), "export {};\n");
   await writeFile(path.join(projectRoot, "node_modules", "fixture-package", "index.js"), "export {};\n");
   await writeFile(path.join(projectRoot, "package.json"), JSON.stringify({ name: "wecom-codex-bridge", version: "2.1.0" }));
-  await writeFile(path.join(projectRoot, "package-lock.json"), JSON.stringify({ lockfileVersion: 3 }));
+  await writeFile(path.join(projectRoot, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/fixture-package": {} } }));
   return { directory, projectRoot, stateDir };
 }
 
@@ -114,4 +118,33 @@ test("runtime bundle rejects a symlinked runtime directory", async () => {
   } finally {
     await rm(env.directory, { recursive: true, force: true });
   }
+});
+
+test("production staging and app metadata use the lockfile without trimming runtime assets", async t => {
+  const { projectRoot, stateDir } = await fixture();
+  t.after(() => rm(path.dirname(projectRoot), { recursive: true, force: true }));
+  const packages = { "": {}, "node_modules/fixture-package": {} };
+  for (const [name, entry] of Object.entries({
+    "@shared/runtime": { optional: true }, "@shared/compiler": { dev: true },
+    "fixture-package/node_modules/shared": { devOptional: true },
+    "fixture-package/node_modules/test": { dev: true }, stray: null,
+  })) {
+    const dir = path.join(projectRoot, "node_modules", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "index.js"), "export {};");
+    if (entry) packages["node_modules/" + name] = entry;
+  }
+  await writeFile(path.join(projectRoot, "package-lock.json"), JSON.stringify({ packages }));
+  const staged = await stageRuntimeBundle(projectRoot, stateDir);
+  const modules = path.join(staged.candidate, "node_modules");
+  assert.deepEqual(await readdir(path.join(modules, "@shared")), ["runtime"]);
+  assert.deepEqual(await readdir(path.join(modules, "fixture-package/node_modules")), ["shared"]);
+  await assert.rejects(access(path.join(modules, "stray")));
+  await access(path.join(projectRoot, "node_modules/@shared/compiler/index.js"));
+  assert.deepEqual(await runtimeBundleDigest(staged.candidate), await productionRuntimeDigest(projectRoot));
+  await mkdir(path.join(modules, "stray"));
+  await writeFile(path.join(modules, "stray/injected.js"), "");
+  assert.notDeepEqual(await runtimeBundleDigest(staged.candidate), await productionRuntimeDigest(projectRoot));
+  await rm(path.join(projectRoot, "dist/compute/file-tools.py"));
+  await assert.rejects(stageRuntimeBundle(projectRoot, stateDir), /file-tools.py/);
 });

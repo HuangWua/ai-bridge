@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { deploymentId, pruneDeploymentRecords, updateDeploymentManifest } from "./deployment-storage.mjs";
+import { deploymentId, updateDeploymentManifest } from "./deployment-storage.mjs";
 import { controlApp, verifyBuild, verifyInstalledHelper, verifySignature } from "./control-app-bundle.mjs";
 import { pruneControlBackups, replaceControlApp } from "./control-app-deployment.mjs";
-import { runtimeLayout } from "./runtime-bundle.mjs";
+import { pruneCompletedDeployment } from "./service-deployment.mjs";
+import { readFile, rm } from "node:fs/promises";
+import { runtimeBundleDigest, runtimeLayout } from "./runtime-bundle.mjs";
 
 if (process.platform !== "darwin") throw new Error("控制台安装仅支持 macOS");
 const execFileAsync = promisify(execFile);
@@ -57,8 +59,34 @@ const manifestPath = await updateDeploymentManifest(config.stateDir, currentDepl
 
 let appPruned = 0;
 try {
-  appPruned = (await pruneControlBackups(home)).removed.length;
-  await pruneDeploymentRecords(config.stateDir);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const service = manifest.components.service;
+  const launchAgents = path.join(home, "Library/LaunchAgents");
+  if (!service || service.runtimeUnchanged) {
+    // A control-only refresh or same-build reinstall has no new service backup.
+    // Discard only its temporary duplicates, keeping the previous matched pair.
+    if (result.backup && result.previousDigest === info.BridgeRuntimeDigest) {
+      await rm(result.backup, { recursive: true });
+      result.backup = null;
+    }
+    if (service?.runtimeUnchanged && /^com\.openai\.wecom-codex-bridge\.plist\.backup-\d+$/u.test(service.launchAgentBackup)) {
+      await rm(path.join(launchAgents, service.launchAgentBackup));
+    }
+    await updateDeploymentManifest(config.stateDir, currentDeploymentId, {
+      components: {
+        ...(service ? { service: { ...service, launchAgentBackup: null } } : {}),
+        controlApp: { ...manifest.components.controlApp, backup: result.backup ? path.basename(result.backup) : null },
+      },
+    });
+  } else {
+    if (service.runtimeBackup && result.previousDigest) {
+      if (!/^backup-\d+$/u.test(service.runtimeBackup)) throw new Error("旧运行包目录名无效");
+      const prior = path.join(runtimeLayout(config.stateDir).root, service.runtimeBackup);
+      if ((await runtimeBundleDigest(prior)).sha256 !== result.previousDigest) throw new Error("旧服务与旧控制台不匹配，保留现场");
+    }
+    appPruned = (await pruneControlBackups(home, manifest.components.controlApp.backup)).removed.length;
+    await pruneCompletedDeployment({ stateDir: config.stateDir, launchAgents, manifest });
+  }
 } catch (error) {
   process.stderr.write(`旧控制台清理失败，当前控制台保持已安装：${error instanceof Error ? error.message : String(error)}\n`);
 }

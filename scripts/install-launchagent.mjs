@@ -88,9 +88,6 @@ const { readMaintenanceSnapshot, requestMaintenance } = await import(pathToFileU
 const { assertInstallSettled, readInstallFence, writeInstallFence } = await import(pathToFileURL(path.join(projectRoot, "dist/runtime/install-fence.js")).href);
 await new AdminOperationCoordinator(stateDir).run(async (operationContext) => {
 const previousFence = await assertInstallSettled(stateDir);
-const release = await import(pathToFileURL(path.join(projectRoot, "dist/codex-runtime/release-upgrade.js")).href);
-const runtimePlan = await release.planReleaseUpgrade(config, configPath, reviewedPath);
-if (confirmedRelease && runtimePlan.previewDigest !== confirmedRelease) throw new Error("正式版升级预览已变化");
 async function checkInstallationIdle() {
   const snapshot = await readMaintenanceSnapshot(stateDir, { replacingConfig: Boolean(reviewedPath) });
   if (snapshot.counts.waitingReplies) throw new Error("仍有待补充的原任务，请在原私聊继续或停止后再切换配置");
@@ -106,7 +103,16 @@ try {
 }
 const preparedRuntime = await stageRuntimeBundle(projectRoot, stateDir);
 const stagedCliPath = path.join(preparedRuntime.candidate, "dist", "cli.js");
-const runtimeUnchanged = await runtimeBundleMatchesCurrent(preparedRuntime);
+let release, runtimePlan, runtimeUnchanged;
+try {
+  release = await import(pathToFileURL(path.join(preparedRuntime.candidate, "dist/codex-runtime/release-upgrade.js")).href);
+  runtimePlan = await release.planReleaseUpgrade(config, configPath, reviewedPath);
+  if (confirmedRelease && runtimePlan.previewDigest !== confirmedRelease) throw new Error("正式版升级预览已变化");
+  runtimeUnchanged = await runtimeBundleMatchesCurrent(preparedRuntime);
+} catch (error) {
+  await discardStagingBundle(preparedRuntime);
+  throw error;
+}
 const executablePath = [...new Set([
   path.dirname(process.execPath),
   "/opt/homebrew/bin",
@@ -140,9 +146,7 @@ try {
   process.stdout.write("正在执行上线前检查……\n");
   execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", stagedCliPath, "doctor", "--offline",
     "--config", reviewedPath ?? configPath], { stdio: "inherit", timeout: 120_000 });
-  const { bridgeBuildDigest } = await import(pathToFileURL(path.join(preparedRuntime.candidate, "dist/codex-runtime/fingerprint.js")).href);
-  const candidateBridgeDigest = await bridgeBuildDigest();
-  if(candidateBridgeDigest!==runtimePlan.bridgeDigest)throw new Error("待安装 Bridge 构建与预览不一致");
+  const candidateBridgeDigest = runtimePlan.bridgeDigest;
 
   process.stdout.write("正在平稳停止现有服务（如有）……\n");
   maintenanceBoot = await readLock(stateDir);
@@ -161,7 +165,8 @@ try {
     updatedAt: new Date().toISOString(), reason: null };
   await writeInstallFence(stateDir, fence);
   mutationStarted = true;
-  await stopOwnedBridge(configPath, operationContext);
+  // A cold discovery may still be draining. Wait up to 60s without force-killing.
+  await stopOwnedBridge(configPath, operationContext, undefined, 240);
   await launchctl(["bootout", serviceTarget, destination], true);
   await release.switchRelease(configPath, config, runtimePlan);
   try {
@@ -272,8 +277,8 @@ try {
   await discardStagingBundle(preparedRuntime);
 }
 
-const { manifestPath, runtimePruned, launchAgentPruned } = await recordReadyService({
-  stateDir, launchAgents, deploymentId: currentDeploymentId,
+const manifestPath = await recordReadyService({
+  stateDir, deploymentId: currentDeploymentId,
   configRevision: config.revision,
   service: {
     cliVersion: runtimePlan.cli.current.version,
@@ -281,13 +286,14 @@ const { manifestPath, runtimePruned, launchAgentPruned } = await recordReadyServ
     digest: preparedRuntime.identity.digest,
     runtimeUnchanged,
     runtimeActivated,
+    priorConfig: runtimePlan.replacement ? `prior-release-${runtimePlan.previewDigest}.json` : null,
     runtimeBackup: runtimeBackup ? path.basename(runtimeBackup) : null,
     launchAgentBackup: plistBackup ? path.basename(plistBackup) : null,
   },
 });
 
 process.stdout.write(`服务已安装并启动。\n登录后自动启动：${loginAutoStartEnabled ? "已开启" : "已关闭（保留原设置）"}\n配置：${configPath}\n运行快照：${preparedRuntime.current}\n日志：${path.join(stateDir, "logs")}\n`);
-process.stdout.write(`运行快照：${runtimeUnchanged ? "构建摘要未变化，已复用当前版本" : "已切换新版本"}；清理旧快照 ${runtimePruned} 份，清理旧启动项 ${launchAgentPruned} 份。\n`);
+process.stdout.write(`运行快照：${runtimeUnchanged ? "构建摘要未变化，已复用当前版本" : "已切换新版本"}。\n`);
 process.stdout.write(`部署清单：${manifestPath}\n`);
 if (plistBackup) process.stdout.write(`旧启动项已备份：${plistBackup}\n`);
 if (runtimeBackup) process.stdout.write(`旧运行快照已备份：${runtimeBackup}\n`);

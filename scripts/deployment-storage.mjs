@@ -2,9 +2,7 @@ import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/
 import path from "node:path";
 
 export const DEPLOYMENT_STORAGE_POLICY = Object.freeze({
-  runtimeBackups: 2,
-  launchAgentBackups: 2,
-  controlAppBackups: 2,
+  backups: 1,
   deploymentRecords: 10,
 });
 
@@ -23,7 +21,7 @@ async function ensurePrivateDirectory(directory) {
   if ((info.mode & 0o077) !== 0) throw new Error(`Managed backup path must be owner-only: ${directory}`);
 }
 
-export async function pruneTimestampedBackups({ directory, pattern, kind, keep }) {
+export async function pruneTimestampedBackups({ directory, pattern, kind, keep, preserve }) {
   if (!(pattern instanceof RegExp) || pattern.global || pattern.sticky) throw new Error("Backup pattern must be a stable regular expression");
   if (!Number.isInteger(keep) || keep < 0 || keep > 100) throw new Error("Backup retention must be between 0 and 100");
   const root = path.resolve(directory);
@@ -47,6 +45,11 @@ export async function pruneTimestampedBackups({ directory, pattern, kind, keep }
     candidates.push({ name, target, timestamp });
   }
   candidates.sort((left, right) => right.timestamp - left.timestamp || right.name.localeCompare(left.name));
+  if (preserve) {
+    const index = candidates.findIndex(entry => entry.name === preserve);
+    if (index < 0 || !keep) throw new Error("待保留的备份不在已核实清单，停止清理");
+    candidates.unshift(...candidates.splice(index, 1));
+  }
   const retained = candidates.slice(0, keep).map((entry) => entry.target);
   const removed = [];
   for (const entry of candidates.slice(keep)) {

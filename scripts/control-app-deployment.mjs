@@ -76,7 +76,7 @@ export async function replaceControlApp({ home, source, name = controlApp, verif
     }
     await register(destination.app);
     if (previous && previous.name !== name && desktop?.isDirectory() && await ownedLink(previous)) await unlink(previous.link);
-    return { ...destination, backup, shortcutResult, previousVersion: previous?.info.CFBundleShortVersionString ?? null };
+    return { ...destination, backup, shortcutResult, previousDigest: previous?.info.BridgeRuntimeDigest, previousVersion: previous?.info.CFBundleShortVersionString ?? null };
   } catch (error) {
     if (installed) {
       const current = await stat(destination.app);
@@ -109,12 +109,11 @@ export async function disableControlApp(home) {
   return disabled;
 }
 
-export async function pruneControlBackups(home) {
+export async function pruneControlBackups(home, preserve) {
   const directory = path.join(home, "Applications");
-  // Keep the 2.9.1 migration backup outside the rotating 3.0 set.
-  const pattern = /^AI Bridge\.app\.backup-(\d+)$/u;
+  const pattern = /^(?:AI Bridge|企微 Codex Bridge 控制台)\.app\.backup-(\d+)$/u;
   for (const name of await readdir(directory)) {
-    if (pattern.test(name)) await controlInfo(path.join(directory, name), controlApp);
+    if (pattern.test(name)) await controlInfo(path.join(directory, name), name.startsWith(legacyApp) ? legacyApp : controlApp);
   }
-  return pruneTimestampedBackups({ directory, pattern, kind: "directory", keep: DEPLOYMENT_STORAGE_POLICY.controlAppBackups });
+  return pruneTimestampedBackups({ directory, pattern, kind: "directory", keep: DEPLOYMENT_STORAGE_POLICY.backups, preserve });
 }

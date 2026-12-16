@@ -12,7 +12,7 @@ import { readMaintenanceSnapshot, requestMaintenance } from "../runtime/maintena
 import { readLock } from "../runtime/single-instance.js";
 import { createLogger } from "../utils/logger.js";
 import { verifyCliProtocol } from "./cli-contract.js";
-import { cliDirectory, latestRelease, newerVersion, stageRelease, type CliBuild, type Release } from "./cli-release.js";
+import { cliDirectory, inspectCli, latestRelease, newerVersion, stageRelease, type CliBuild, type Release } from "./cli-release.js";
 import { cliPlanDigest, readCliSelection, type CliSelection, type RuntimeOperation } from "./cli-selection.js";
 
 async function currentService(config: BridgeConfig, digest: string) {
@@ -105,6 +105,16 @@ export async function verifyCliSharing(config: BridgeConfig, current: CliBuild, 
   }
 }
 
+// Called by the update worker under the administrative lock. Only retire a
+// previously verified package after reading the newly committed pair back.
+export async function retireCli(config: BridgeConfig, retired: CliBuild, inspect = inspectCli) {
+  const active = await readCliSelection(config);
+  if ([active.current, active.previous].some(item => item?.archiveDigest === retired.archiveDigest)) return;
+  const directory = cliDirectory(config.stateDir, retired);
+  await inspect(directory, retired, retired);
+  await rm(directory, { recursive: true });
+}
+
 export async function executeCliUpdate(config: BridgeConfig, op: RuntimeOperation, signal: AbortSignal,
   progress: (phase: string, target?: CliBuild) => Promise<void>) {
   const { kind, expectedDigest: digest, operationId: id } = op;
@@ -137,5 +147,10 @@ export async function executeCliUpdate(config: BridgeConfig, op: RuntimeOperatio
   if (canonicalDigest((await readCliSelection(config)).current) !== canonicalDigest(target)) {
     if (failure instanceof Error && failure.message === "CLI_BUSY") throw failure;
     throw new Error("CLI_STALE");
+  }
+  if (active.previous && kind === "CLI_UPDATE") {
+    await retireCli(config, active.previous).catch(() => {
+      process.stderr.write("CLI 已切换，未能清理旧包，已保留待核对。\n");
+    });
   }
 }

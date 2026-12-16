@@ -40,7 +40,6 @@ export interface ConfigManagerOptions {
   runtimePreflight?: (candidate: BridgeConfig) => Promise<void>;
   inventory?: (config: BridgeConfig) => Promise<CapabilityInventorySnapshot>;
   lifecycle?: ConfigServiceLifecycle;
-  maxBackups?: number;
   maintenance?: (operationId: string, action: "PAUSE" | "RESUME") => Promise<void>;
 }
 
@@ -153,12 +152,10 @@ function needsInventory(current: BridgeConfig, candidate: BridgeConfig): boolean
 
 export class ConfigManager {
   private readonly lifecycle: ConfigServiceLifecycle;
-  private readonly maxBackups: number;
 
   constructor(readonly configPath: string, private readonly options: ConfigManagerOptions = {}) {
     this.configPath = path.resolve(configPath);
     this.lifecycle = options.lifecycle ?? inactiveLifecycle;
-    this.maxBackups = options.maxBackups ?? 20;
   }
 
   async snapshot() {
@@ -207,7 +204,7 @@ export class ConfigManager {
 
       const originalText = await readOwnerOnlyText(this.configPath, "配置文件");
       if (originalText !== sourceText) throw new Error("配置源文件已改变，请刷新后重新确认");
-      const backupFile = await this.writeBackup(current, originalText);
+      let backupFile: string | undefined;
       const serviceWasRunning = await this.lifecycle.isRunning();
       const operationId = randomUUID();
       const boot = await readLock(current.stateDir);
@@ -232,6 +229,7 @@ export class ConfigManager {
 
         stage = "写入候选配置";
         if (await readOwnerOnlyText(this.configPath, "配置文件") !== originalText) throw new Error("配置源文件已改变，请刷新后重新确认");
+        backupFile = await this.writeBackup(current, originalText);
         await atomicWrite(this.configPath, prettyCanonicalJson(preview.candidate));
         configWritten = true;
         if (serviceWasRunning) {
@@ -273,12 +271,13 @@ export class ConfigManager {
           });
         }
         if (serviceWasRunning && (await readLock(current.stateDir))?.token === boot?.token) await maintenance("RESUME");
+        if (backupFile && (!configWritten || restoredService)) await unlink(backupFile).catch(() => undefined);
         const recovery = configWritten ? `已恢复上一修订${restoredService ? "" : "，服务恢复未确认，请查看诊断中心"}` : "原配置未改动";
         throw new Error(`配置应用失败（${stage}），${recovery}：${safeError(error)}`, { cause: error });
       }
 
       if (serviceWasRunning && (await readLock(current.stateDir))?.token === boot?.token) await maintenance("RESUME");
-      await this.pruneBackups(current.stateDir);
+      await this.pruneBackups(current.stateDir, backupFile);
       return {
         ...preview,
         applied: true,
@@ -466,15 +465,13 @@ export class ConfigManager {
     return filePath;
   }
 
-  private async pruneBackups(stateDir: string): Promise<void> {
+  private async pruneBackups(stateDir: string, keep: string): Promise<void> {
     const directory = this.backupDirectory(stateDir);
-    const entries = await Promise.all((await readdir(directory)).map(async (name) => ({
-      name,
-      info: await stat(path.join(directory, name)),
-    })));
-    const backups = entries.filter((entry) => entry.info.isFile() && /^config-r\d+-\d+-[a-f0-9]{12}\.json$/u.test(entry.name))
-      .sort((left, right) => right.info.mtimeMs - left.info.mtimeMs);
-    for (const entry of backups.slice(this.maxBackups)) await unlink(path.join(directory, entry.name));
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^config-r\d+-\d+-[a-f0-9]{12}\.json$/u.test(entry.name)) continue;
+      const file = path.join(directory, entry.name);
+      if (file !== keep) await unlink(file);
+    }
   }
 }
 

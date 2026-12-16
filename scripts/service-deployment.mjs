@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   DEPLOYMENT_STORAGE_POLICY,
@@ -77,7 +78,7 @@ export async function waitForServiceReady(readStatus, { now = Date.now, pause = 
 
 // Called only after the new service is committed and ready. Never roll it back
 // or rotate recovery files if the matching App cannot verify its receipt.
-export async function recordReadyService({ stateDir, launchAgents, deploymentId, configRevision, service }) {
+export async function recordReadyService({ stateDir, deploymentId, configRevision, service }) {
   let manifestPath;
   try {
     manifestPath = await updateDeploymentManifest(stateDir, deploymentId, {
@@ -86,20 +87,30 @@ export async function recordReadyService({ stateDir, launchAgents, deploymentId,
   } catch (cause) {
     throw new Error(`服务已提交并就绪，部署清单 ${deploymentId} 写入失败。已保留当前服务和历史备份，请核对后再操作。`, { cause });
   }
+  return manifestPath;
+}
 
-  let runtimePruned = 0;
-  let launchAgentPruned = 0;
-  try {
-    runtimePruned = (await pruneRuntimeBackups(stateDir)).removed.length;
-    launchAgentPruned = (await pruneTimestampedBackups({
-      directory: launchAgents,
-      pattern: /^com\.openai\.wecom-codex-bridge\.plist\.backup-(\d+)$/u,
-      kind: "file",
-      keep: DEPLOYMENT_STORAGE_POLICY.launchAgentBackups,
-    })).removed.length;
-    await pruneDeploymentRecords(stateDir);
-  } catch (error) {
-    process.stderr.write(`历史部署清理失败，服务保持运行：${error instanceof Error ? error.message : String(error)}\n`);
+// A joint install owns just one rollback set. Never rotate it at service-ready.
+export async function pruneCompletedDeployment({ stateDir, launchAgents, manifest }) {
+  if (manifest.status !== "complete") throw new Error("控制台与服务尚未共同就绪");
+  const { service, controlApp } = manifest.components;
+  if (!service || service.digest !== controlApp?.runtimeDigest) throw new Error("部署组合不匹配");
+  await pruneRuntimeBackups(stateDir, DEPLOYMENT_STORAGE_POLICY.backups, service.runtimeBackup);
+  await pruneTimestampedBackups({
+    directory: launchAgents,
+    pattern: /^com\.openai\.wecom-codex-bridge\.plist\.backup-(\d+)$/u,
+    kind: "file", keep: DEPLOYMENT_STORAGE_POLICY.backups, preserve: service.launchAgentBackup,
+  });
+  const configs = path.join(stateDir, "config-backups");
+  const directory = await lstat(configs).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (directory && !directory.isDirectory()) throw new Error("配置备份目录无效");
+  for (const file of directory ? await readdir(configs, { withFileTypes: true }) : []) {
+    if (file.isFile() && /^prior-release-[a-f0-9]{64}\.json$/u.test(file.name) && file.name !== service.priorConfig) {
+      await unlink(path.join(configs, file.name));
+    }
   }
-  return { manifestPath, runtimePruned, launchAgentPruned };
+  await pruneDeploymentRecords(stateDir);
 }

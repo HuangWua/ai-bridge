@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,7 +9,7 @@ import { cliDirectory, newerVersion, parseLatest, unpackRelease, validateArchive
 import { cliExecution, cliPlanDigest, commitCliSelection, readCliSelection, operationFile, selectionFile, taskCliVersion,
   type CliAction, type RuntimeOperation } from "../../src/codex-runtime/cli-selection.js";
 import { seedCli, syntheticCli as initial } from "../fakes/cli.js";
-import { checkCliUpdate, checkModels, executeCliUpdate, updatePreview, verifyCliSharing } from "../../src/codex-runtime/cli-update.js";
+import { retireCli, checkCliUpdate, checkModels, executeCliUpdate, updatePreview, verifyCliSharing } from "../../src/codex-runtime/cli-update.js";
 import { writePrivateJson } from "../../src/codex-runtime/files.js";
 import { canonicalDigest } from "../../src/config/canonical.js";
 import { controlRequestSchema } from "../../src/control/protocol.js";
@@ -291,4 +291,22 @@ test("升级与回退使用三个受限进程交接同一合成会话，续接�
   for (fault of ["id", "profile", "ephemeral", "release"]) await assert.rejects(run());
   assert.equal(roots.size, 5);
   for (const root of roots) await assert.rejects(readFile(root), { code: "ENOENT" });
+});
+
+test("只回收已退出当前和回退选择的完整旧 CLI，异常包原样保留", async t => {
+  const { config } = await fixture(t);
+  const prior = { ...build, archiveDigest: "e".repeat(64) };
+  const directory = cliDirectory(config.stateDir, prior);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "file"), "test");
+  await writePrivateJson(selectionFile(config), { current: build, previous: prior });
+  const inspect = async () => prior;
+  await retireCli(config, prior, inspect);
+  await retireCli(config, build, async () => assert.fail());
+  assert.equal(await readFile(path.join(directory, "file"), "utf8"), "test");
+  await writePrivateJson(selectionFile(config), { current: initial, previous: build });
+  await assert.rejects(retireCli(config, prior, async () => { throw Error("changed"); }), /changed/);
+  assert.equal(await readFile(path.join(directory, "file"), "utf8"), "test");
+  await retireCli(config, prior, inspect);
+  await assert.rejects(readFile(path.join(directory, "file")), { code: "ENOENT" });
 });

@@ -55,11 +55,39 @@ export async function verifyRuntimeBundle(bundlePath) {
   return { name: metadata.name, version: metadata.version };
 }
 
-export async function runtimeBundleDigest(bundlePath) {
+// Use npm's resolved production graph, including shared and optional dependencies.
+// Both App metadata and staging must see exactly the same files. Installed trees
+// are always verified in full, including unexpected additions.
+async function productionFilter(root) {
+  const { packages } = JSON.parse(await readFile(path.join(root, "package-lock.json"), "utf8"));
+  if (!packages?.[""]) throw new Error("缺少 npm 依赖锁定清单");
+  if (!(await lstat(path.join(root, "node_modules"))).isDirectory()) throw new Error("依赖根目录无效");
+  const allowed = new Set();
+  for (const [name, entry] of Object.entries(packages)) {
+    if (!name || entry.dev === true) continue;
+    allowed.add(name);
+    if (path.basename(path.dirname(name)).startsWith("@")) allowed.add(path.dirname(name));
+  }
+  return relative => {
+    if (!relative.startsWith("node_modules/")) return true;
+    const parent = path.basename(path.dirname(relative));
+    // Only match package boundaries. Keep package assets, but omit npm's
+    // development launchers, private install index and unlisted packages.
+    return (parent !== "node_modules" && !(parent.startsWith("@") &&
+      path.basename(path.dirname(path.dirname(relative))) === "node_modules")) || allowed.has(relative);
+  };
+}
+
+export async function productionRuntimeDigest(root) {
+  return runtimeBundleDigest(root, await productionFilter(root));
+}
+
+export async function runtimeBundleDigest(bundlePath, include = () => true) {
   const root = path.resolve(bundlePath);
   const hash = createHash("sha256");
   let files = 0;
   async function visit(relativePath) {
+    if (!include(relativePath)) return;
     const absolutePath = path.join(root, relativePath);
     const info = await lstat(absolutePath);
     if (info.isSymbolicLink()) {
@@ -90,9 +118,11 @@ export async function stageRuntimeBundle(projectRoot, stateDir) {
   const candidate = path.join(stagingRoot, "bundle");
   try {
     await mkdir(candidate, { mode: 0o700 });
+    const include = await productionFilter(sourceRoot);
     for (const name of REQUIRED_DIRECTORIES) {
       await cp(path.join(sourceRoot, name), path.join(candidate, name), {
         recursive: true,
+        filter: source => include(path.relative(sourceRoot, source)),
         force: false,
         errorOnExist: true,
         mode: constants.COPYFILE_FICLONE,
@@ -107,6 +137,7 @@ export async function stageRuntimeBundle(projectRoot, stateDir) {
       });
     }
     const identity = await verifyRuntimeBundle(candidate);
+    await requireRegularFile(path.join(candidate, "dist/compute/file-tools.py"));
     const digest = await runtimeBundleDigest(candidate);
     await writeFile(path.join(candidate, RUNTIME_METADATA_FILE), `${JSON.stringify({
       schemaVersion: 1,
@@ -161,12 +192,12 @@ export async function discardStagingBundle(prepared) {
   await rm(prepared.stagingRoot, { recursive: true, force: true });
 }
 
-export async function pruneRuntimeBackups(stateDir, keep = DEPLOYMENT_STORAGE_POLICY.runtimeBackups) {
+export async function pruneRuntimeBackups(stateDir, keep = DEPLOYMENT_STORAGE_POLICY.backups, preserve) {
   const layout = runtimeLayout(stateDir);
   return pruneTimestampedBackups({
     directory: layout.root,
     pattern: /^backup-(\d+)$/u,
     kind: "directory",
-    keep,
+    keep, preserve,
   });
 }
