@@ -68,7 +68,7 @@ test("maintenance COUNT matrix includes uncertain/future retries but not unclick
     CREATE TABLE approvals(id TEXT,task_id TEXT,status TEXT,resolved_at TEXT); CREATE TABLE approval_applications(approval_id TEXT,status TEXT);
     CREATE TABLE input_batches(id TEXT,status TEXT); CREATE TABLE attachment_receipts(status TEXT);
     CREATE TABLE attachment_input_snapshots(status TEXT); CREATE TABLE card_actions(status TEXT);
-    CREATE TABLE outbox(status TEXT,attempts INTEGER); CREATE TABLE delivery_attempts(outcome TEXT);
+    CREATE TABLE outbox(status TEXT,attempts INTEGER); CREATE TABLE delivery_attempts(outcome TEXT,id TEXT,task_id TEXT,finished_at TEXT,channel_kind TEXT,artifact_id TEXT);
     CREATE TABLE session_workspaces(state TEXT); CREATE TABLE sessions(lifecycle_state TEXT);
     INSERT INTO tasks VALUES('settled','SUCCEEDED','done','SENT','now'); INSERT INTO input_batches VALUES('done','DISPATCHED');
     INSERT INTO card_actions VALUES('PENDING'); INSERT INTO outbox VALUES('FAILED',8);`);
@@ -89,11 +89,22 @@ test("maintenance COUNT matrix includes uncertain/future retries but not unclick
     ["waitingAttachmentSnapshots","INSERT INTO attachment_input_snapshots VALUES('WAITING')","DELETE FROM attachment_input_snapshots"],
     ["cardActions","INSERT INTO card_actions VALUES('CLAIMED')","DELETE FROM card_actions WHERE status='CLAIMED'"],
     ["outbox","INSERT INTO outbox VALUES('FAILED',1)","DELETE FROM outbox WHERE attempts=1"],
-    ["deliveries","INSERT INTO delivery_attempts VALUES('UNCERTAIN')","DELETE FROM delivery_attempts"],
+    ["deliveries","INSERT INTO delivery_attempts(outcome) VALUES('UNCERTAIN')","DELETE FROM delivery_attempts"],
     ["resources","INSERT INTO session_workspaces VALUES('CLEANING')","DELETE FROM session_workspaces"],
     ["archives","INSERT INTO sessions VALUES('ARCHIVING')","DELETE FROM sessions"],
   ];
   for (const [key,add,remove] of cases) { db.db.exec(add); const result=maintenanceSnapshot(db); assert.equal(result.idle,false,key); assert.equal(result.counts[key],1,key); db.db.exec(remove); }
+  db.db.exec(`UPDATE tasks SET status='FAILED', delivery_status='UNCERTAIN' WHERE id='settled';
+    INSERT INTO delivery_attempts VALUES('UNCERTAIN','d','settled','now','reply-final',NULL)`);
+  assert.deepEqual(maintenanceSnapshot(db).blockers, ["tasks","batches","deliveries"]);
+  const switchable = () => maintenanceSnapshot(db, { switchingCli: true }).idle;
+  assert.equal(switchable(), true);
+  for (const change of ["finished_at=NULL", "artifact_id='file'", "outcome='SENDING'", "channel_kind='upload'"]) {
+    db.db.exec(`UPDATE delivery_attempts SET ${change}`);
+    assert.equal(switchable(), false, change);
+    db.db.exec("UPDATE delivery_attempts SET outcome='UNCERTAIN', finished_at='now', channel_kind='reply-final', artifact_id=NULL");
+  }
+  db.db.exec("DELETE FROM delivery_attempts; UPDATE tasks SET delivery_status='SENT'");
   assert.equal(maintenanceSnapshot(db).idle,true);
 });
 test("settled dispatched approvals do not block maintenance; incomplete or uncertain applications remain blocked without rewriting facts",async(t)=>{

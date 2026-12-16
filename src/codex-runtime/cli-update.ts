@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CodexAppServerClient } from "../adapters/codex/client.js";
@@ -115,6 +116,21 @@ export async function retireCli(config: BridgeConfig, retired: CliBuild, inspect
   await rm(directory, { recursive: true });
 }
 
+// Retry only a confirmed non-commit during background discovery. When clear, the service
+// rechecks SQLite, worker identity, signed package and preview under the gate.
+// Lost acknowledgements go straight to the selection read-back below.
+export async function requestCliSwitch(stateDir: string, bootId: string, id: string, signal: AbortSignal) {
+  const deadline = performance.now() + 60_000;
+  for (;;) {
+    signal.throwIfAborted();
+    try { return await requestMaintenance(stateDir, bootId, id, "SWITCH_CLI"); }
+    catch (error) {
+      if (!(error instanceof Error && error.message === "CLI_WARMUP") || performance.now() >= deadline) throw error;
+      await delay(1000, undefined, { signal });
+    }
+  }
+}
+
 export async function executeCliUpdate(config: BridgeConfig, op: RuntimeOperation, signal: AbortSignal,
   progress: (phase: string, target?: CliBuild) => Promise<void>) {
   const { kind, expectedDigest: digest, operationId: id } = op;
@@ -123,7 +139,7 @@ export async function executeCliUpdate(config: BridgeConfig, op: RuntimeOperatio
   const next = kind === "CLI_UPDATE" ? await latestRelease(signal) : active.previous;
   if (!next || op.confirmedPreviewDigest !== cliPlanDigest(kind, digest, lock.token, active, next)
     || (kind === "CLI_UPDATE" && !newerVersion(next.version, active.current.version))) throw new Error("CLI_STALE");
-  if (!(await readMaintenanceSnapshot(config.stateDir)).idle) throw new Error("CLI_BUSY");
+  if (!(await readMaintenanceSnapshot(config.stateDir, { switchingCli: true })).idle) throw new Error("CLI_BUSY");
   const target = kind === "CLI_UPDATE" ? await stageRelease(config.stateDir, next, signal, progress) : active.previous!;
   await progress("CLI_PROTOCOL");
   await verifyCliProtocol(cliDirectory(config.stateDir, target), target, signal)
@@ -142,10 +158,10 @@ export async function executeCliUpdate(config: BridgeConfig, op: RuntimeOperatio
   await progress("CLI_SWITCHING", target);
   signal.throwIfAborted();
   let failure: unknown;
-  try { await requestMaintenance(config.stateDir, lock.token, id, "SWITCH_CLI"); }
+  try { await requestCliSwitch(config.stateDir, lock.token, id, signal); }
   catch (error) { failure = error; }
   if (canonicalDigest((await readCliSelection(config)).current) !== canonicalDigest(target)) {
-    if (failure instanceof Error && failure.message === "CLI_BUSY") throw failure;
+    if (failure instanceof Error && (failure.message === "CLI_BUSY" || failure.message === "CLI_WARMUP")) throw failure;
     throw new Error("CLI_STALE");
   }
   if (active.previous && kind === "CLI_UPDATE") {

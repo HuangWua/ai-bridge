@@ -121,7 +121,7 @@ export class MemberSupport {
     if (watchSources) this.stopWatching ??= watchSources(retry => this.warmup(retry));
     const run = () => warmup(refresh);
     const started = performance.now();
-    this.warming = (gate ? gate.run(run) : run()).then(() => {
+    this.warming = (gate ? gate.run(run, "warmup") : run()).then(() => {
       this.logger.info({ event: "member.warmup.completed", durationMs: Math.round(performance.now() - started) },
         "Member tool discovery ready");
     }).catch(error => {

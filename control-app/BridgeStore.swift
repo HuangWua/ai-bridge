@@ -374,7 +374,9 @@ final class BridgeStore: ObservableObject {
                 self.runtimePollingError = nil
                 self.codexRuntimeOperation = pending
                 self.pollRuntimeOperation(pending.operationId)
-            } else if fresh.runtimeManagement?.pendingCli == nil && self.runtimePollingError != nil {
+            } else if fresh.runtimeManagement?.pendingCli == nil &&
+                        (self.runtimePollingError != nil || self.codexRuntimeOperation?.reason == "CLI_BUSY" ||
+                         self.codexRuntimeOperation?.reason == "CLI_WARMUP") {
                 self.runtimePollTask?.cancel()
                 self.codexRuntimeOperation = nil
                 self.runtimePollingError = nil

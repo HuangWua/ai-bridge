@@ -1320,6 +1320,26 @@ private func testCliOfflineRestoreAndLegacyHelper() async throws {
     current.runtimeManagement = RuntimeManagementCapability(capabilityVersion: 1)
     var upgraded = current
     upgraded.runtimeManagement?.cliUpdates = true
+    for reason in ["CLI_WARMUP", "CLI_BUSY"] {
+        let blocked = CodexRuntimeOperation(operationId: UUID().uuidString, kind: "CLI_UPDATE",
+            state: "FAILED", phase: "CLI_SWITCHING", reason: reason)
+        try require(!blocked.cliMessage.contains("回复") && blocked.cliMessage.contains("保留原版本"),
+                    "未确认有对话时不能声称机器人正在回复")
+        if reason == "CLI_WARMUP" { try require(blocked.cliMessage.contains("后台检查"), "预热超时需说明真实原因") }
+        let cliClient = ScriptedClient(responses: [
+            "snapshot": [try json(upgraded), try json(upgraded)], "history": [.array([]), .array([])],
+            "runtimeCheckCli": [try json(CliUpdatePreview(currentVersion: "0.177.4", latestVersion: "0.178.0",
+                downloadBytes: 1, updateDigest: digest, previousVersion: nil, rollbackDigest: nil, reason: nil))],
+            "runtimeUpdateCli": [try json(blocked)],
+        ])
+        let cliStore = BridgeStore(client: cliClient)
+        await cliStore.refresh()
+        await cliStore.checkCliUpdate()
+        await cliStore.installCliUpdate(restore: false, confirmedDigest: digest)
+        try require(cliStore.codexRuntimeOperation?.reason == reason, "显示本次切换结果")
+        await cliStore.refresh()
+        try require(cliStore.codexRuntimeOperation == nil, "同步后不再展示旧的忙碌提示")
+    }
     for (phase, label) in [("CLI_RESUME", "续接"), ("CLI_SHARING", "共享")] {
         for blocked in [false, true] {
             let check = CodexRuntimeOperation(operationId: UUID().uuidString, kind: "CLI_UPDATE",

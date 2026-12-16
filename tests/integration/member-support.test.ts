@@ -16,7 +16,8 @@ import { AttachmentExtractor } from "../../src/attachments/extract.js";
 import { AttachmentService } from "../../src/attachments/service.js";
 import { deployedWeComEventKey, genericEventKey } from "../../src/channels/projection.js";
 import { DeliveryFailure, type InboundChannelEvent } from "../../src/channels/types.js";
-import { MaintenanceAdmissionGate } from "../../src/runtime/maintenance.js";
+import { MaintenanceAdmissionGate, MaintenanceServer, requestMaintenance } from "../../src/runtime/maintenance.js";
+import { requestCliSwitch } from "../../src/codex-runtime/cli-update.js";
 import { readBridgeStatus } from "../../src/runtime/status.js";
 import { OutboxWorker } from "../../src/delivery/outbox.js";
 import { memberDeliveryAllowed } from "../../src/delivery/target.js";
@@ -2064,6 +2065,41 @@ test("来源变化只启动一次后台刷新，维护时暂停，停机后解�
   refresh();
   assert.deepEqual([watches, scans, disposed], [1, 3, 1]);
   assert.equal(agents.length + channel.deliveries.length, 0);
+});
+
+test("CLI 切换等共享预热结束，期间继续接单，真实工作不被当成预热", async t => {
+  const gate = new MaintenanceAdmissionGate();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const e = await fixture(t, undefined, { gate, warmup: () => pending });
+  const dir = e.config.stateDir;
+  let commits = 0;
+  const server = new MaintenanceServer(dir, "boot", gate, async () => {}, async () => {}, async () => {
+    assert.equal(gate.activeOperations, 0);
+    assert.equal(gate.paused, true);
+    commits++;
+  });
+  server.start();
+  try {
+    e.members.warmup();
+    await assert.rejects(requestMaintenance(dir, "boot", "probe", "SWITCH_CLI"), /CLI_WARMUP/);
+    const signal = AbortSignal.timeout(5000);
+    await gate.run(async () => {
+      await assert.rejects(requestCliSwitch(dir, "boot", "mixed", signal), /CLI_BUSY/);
+    });
+    const change = requestCliSwitch(dir, "boot", "change", signal);
+    const ack = path.join(dir, ".runtime/maintenance-ack.json");
+    for (let i = 0; i < 100 && JSON.parse(await readFile(ack, "utf8")).operationId !== "change"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(JSON.parse(await readFile(ack, "utf8")).blockers, ["warmup"]);
+    assert.equal(gate.paused, false);
+    assert.equal(commits, 0);
+    release();
+    await change;
+    assert.equal(commits, 1);
+    assert.equal(gate.paused, false);
+  } finally { release(); await server.stop(); }
 });
 
 test("多人清单预热不阻塞启动，维护期间不启动，暂停和停机等待在途发现退出", async t => {

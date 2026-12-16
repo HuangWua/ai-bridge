@@ -16,16 +16,24 @@ const admitted = new AsyncLocalStorage<AdmissionLease>();
 export class MaintenanceAdmissionGate {
   private closed = false;
   private inFlight = 0;
+  private warmups = 0;
   private readonly waiters = new Set<() => void>();
   get paused(): boolean { return this.closed; }
   get activeOperations(): number { return this.inFlight; }
+  get onlyWarming(): boolean { return this.warmups > 0 && this.inFlight === this.warmups; }
   assertOpen(): void { const lease = admitted.getStore(); if (this.closed && !(lease?.gate === this && lease.active)) throw new BridgeMaintenanceError(); }
-  async run<T>(operation: () => Promise<T>): Promise<T> {
+  async run<T>(operation: () => Promise<T>, kind: "work" | "warmup" = "work"): Promise<T> {
     this.assertOpen();
     this.inFlight += 1;
+    if (kind === "warmup") this.warmups += 1;
     const lease: AdmissionLease = { gate: this, active: true };
     try { return await admitted.run(lease, operation); }
-    finally { lease.active = false; this.inFlight -= 1; if (this.inFlight === 0) for (const waiter of this.waiters) waiter(); }
+    finally {
+      lease.active = false;
+      if (kind === "warmup") this.warmups -= 1;
+      this.inFlight -= 1;
+      if (this.inFlight === 0) for (const waiter of this.waiters) waiter();
+    }
   }
   close(): void { this.closed = true; }
   reopen(): void { this.closed = false; }
@@ -41,10 +49,24 @@ export class MaintenanceAdmissionGate {
 
 export interface MaintenanceSnapshot { idle: boolean; counts: Record<string, number>; blockers: string[] }
 
+type MaintenanceOptions = { replacingConfig?: boolean; switchingCli?: boolean };
+
 /** COUNT-only, query_only snapshot. No migration, recovery, body or attachment data reads. */
-export function maintenanceSnapshot(database: BridgeDatabase, options: { replacingConfig?: boolean } = {}): MaintenanceSnapshot {
+export function maintenanceSnapshot(database: BridgeDatabase, options: MaintenanceOptions = {}): MaintenanceSnapshot {
+  // A CLI hot switch leaves delivery state intact. Only exempt a finished
+  // final text attempt on a finished task, never an upload or an active send.
+  const cli = options.switchingCli && !options.replacingConfig;
+  const history = cli ? `WITH historical AS (
+    SELECT d.id, d.task_id FROM delivery_attempts d JOIN tasks owner ON owner.id=d.task_id
+    WHERE owner.status IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') AND owner.finished_at IS NOT NULL
+      AND d.outcome='UNCERTAIN' AND d.finished_at IS NOT NULL
+      AND d.channel_kind='reply-final' AND d.artifact_id IS NULL
+  ) ` : "";
+  const uncertain = cli
+    ? "(t.delivery_status='UNCERTAIN' AND NOT EXISTS (SELECT 1 FROM historical h WHERE h.task_id=t.id))"
+    : "t.delivery_status='UNCERTAIN'";
   const queries: Record<string, string> = {
-    tasks: "SELECT count(*) n FROM tasks WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED','WAITING_INPUT') OR delivery_status='UNCERTAIN'",
+    tasks: `${history}SELECT count(*) n FROM tasks t WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED','WAITING_INPUT') OR ${uncertain}`,
     approvals: "SELECT count(*) n FROM approvals WHERE status='PENDING'",
     // DISPATCHED records the submitted decision, not a pending provider action.
     // Retain the durable fact; only a resolved decision and successfully ended
@@ -54,15 +76,16 @@ export function maintenanceSnapshot(database: BridgeDatabase, options: { replaci
       WHERE p.status IN ('PENDING','APPLYING','UNCERTAIN') OR (p.status='DISPATCHED' AND
         (a.id IS NULL OR a.status NOT IN ('APPROVED','DENIED') OR a.resolved_at IS NULL
           OR t.id IS NULL OR t.status<>'SUCCEEDED' OR t.finished_at IS NULL))`,
-    batches: `SELECT count(*) n FROM input_batches b LEFT JOIN tasks t ON t.input_batch_id=b.id
+    batches: `${history}SELECT count(*) n FROM input_batches b LEFT JOIN tasks t ON t.input_batch_id=b.id
       WHERE b.status IN ('OPEN','WAITING_MEDIA','SEALED') OR (b.status='DISPATCHED' AND
-        (t.id IS NULL OR t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED','WAITING_INPUT') OR t.delivery_status='UNCERTAIN'))`,
+        (t.id IS NULL OR t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED','WAITING_INPUT') OR ${uncertain}))`,
     receivingAttachments: "SELECT count(*) n FROM attachment_receipts WHERE status IN ('RECEIVING','VALIDATING')",
     waitingAttachmentSnapshots: "SELECT count(*) n FROM attachment_input_snapshots WHERE status='WAITING'",
     // PENDING card actions are unclicked buttons, not queued callbacks.
     cardActions: "SELECT count(*) n FROM card_actions WHERE status='CLAIMED'",
     outbox: "SELECT count(*) n FROM outbox WHERE status IN ('PENDING','SENDING','UNCERTAIN') OR (status='FAILED' AND attempts<8)",
-    deliveries: "SELECT count(*) n FROM delivery_attempts WHERE outcome IN ('SENDING','UNCERTAIN')",
+    deliveries: `${history}SELECT count(*) n FROM delivery_attempts d WHERE outcome IN ('SENDING','UNCERTAIN')
+      ${cli ? "AND NOT EXISTS (SELECT 1 FROM historical h WHERE h.id=d.id)" : ""}`,
     resources: "SELECT count(*) n FROM session_workspaces WHERE state IN ('CREATING','CLEANING')",
     archives: "SELECT count(*) n FROM sessions WHERE lifecycle_state='ARCHIVING'",
   };
@@ -79,7 +102,7 @@ export function maintenanceSnapshot(database: BridgeDatabase, options: { replaci
   return { idle: blockers.length === 0, counts, blockers };
 }
 
-export async function readMaintenanceSnapshot(stateDir: string, options: { replacingConfig?: boolean } = {}): Promise<MaintenanceSnapshot> {
+export async function readMaintenanceSnapshot(stateDir: string, options: MaintenanceOptions = {}): Promise<MaintenanceSnapshot> {
   const file = path.join(stateDir, "bridge.sqlite");
   try { await access(file); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { idle: true, counts: {}, blockers: [] };
@@ -133,11 +156,15 @@ export class MaintenanceServer {
       // The worker can disappear without leaving a PAUSE behind. Never wait
       // for active conversations, interrupt them or release another operation.
       let blockers = ["inFlightOrUnknown"];
-      if (this.switchCli && !this.pausedOperation && !this.gate.paused && !this.gate.activeOperations
-        && Math.abs(Date.now() - Date.parse(request.requestedAt)) < 8_000) {
+      const available = !this.pausedOperation && !this.gate.paused
+        && Math.abs(Date.now() - Date.parse(request.requestedAt)) < 8_000;
+      if (this.switchCli && available && this.gate.onlyWarming) {
+        // Keep accepting chats. Only an explicit warmup-only refusal can be retried.
+        blockers = ["warmup"];
+      } else if (this.switchCli && available && !this.gate.activeOperations) {
         this.gate.close();
         try {
-          const snapshot = await readMaintenanceSnapshot(this.stateDir);
+          const snapshot = await readMaintenanceSnapshot(this.stateDir, { switchingCli: true });
           if (snapshot.idle) {
             await this.switchCli(request.operationId);
             blockers = [];
@@ -186,7 +213,10 @@ export async function requestMaintenance(stateDir: string, bootId: string, opera
     });
     if (ack?.requestId === requestId && ack.operationId === operationId && ack.bootId === bootId
       && (action === "PAUSE" ? ack.status !== "RESUMED" : ack.status === "RESUMED" || (action === "SWITCH_CLI" && ack.status === "BUSY"))) {
-      if (action === "SWITCH_CLI" && ack.status === "BUSY") throw new Error(ack.blockers.includes("cliSelection") ? "CLI_STALE" : "CLI_BUSY");
+      if (action === "SWITCH_CLI" && ack.status === "BUSY") {
+        if (ack.blockers.length === 1 && ack.blockers[0] === "warmup") throw new Error("CLI_WARMUP");
+        throw new Error(ack.blockers.includes("cliSelection") ? "CLI_STALE" : "CLI_BUSY");
+      }
       if (ack.status === "BUSY") throw new Error(`Bridge 维护切换被阻断：${ack.blockers.join("、")}`);
       return;
     }

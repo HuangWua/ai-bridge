@@ -532,12 +532,13 @@ struct CodexRuntimeOperation: Codable, Identifiable, Sendable {
             case "CLI_CATALOG": return "正在核对可用模型和推理强度…"
             case "CLI_SHARING": return "正在用临时私聊核对共享工具和技能…"
             case "CLI_RESUME": return "正在验证更新和回退后能否续接同一会话…"
-            case "CLI_SWITCHING": return "正在确认机器人空闲并切换版本…"
+            case "CLI_SWITCHING": return "正在确认服务状态，后台检查结束后会自动切换…"
             default: return "正在准备 CLI 更新…"
             }
         }
         switch reason {
-        case "CLI_BUSY": return "机器人还在回复或发送文件。请在空闲后重试。"
+        case "CLI_BUSY": return "上次切换时服务尚未空闲，已保留原版本。请稍后重试。"
+        case "CLI_WARMUP": return "共享工具和技能的后台检查仍未结束，已保留原版本。请稍后重试。"
         case "CLI_MODEL": return "目标版本不支持当前模型或推理强度。请先选择两版都支持的设置并应用。"
         case "CLI_NETWORK", "CLI_DOWNLOAD": return "无法下载官方版本，请检查网络后重试。"
         case "CLI_CATALOG", "CLI_THREAD": return "无法核实账号的模型或只读会话。请确认 Codex 登录状态后重试。"
