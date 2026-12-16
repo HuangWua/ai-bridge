@@ -1,8 +1,27 @@
 # AI Bridge
 
-**在企业微信里私聊 Codex，直接收取处理好的文件。** 一台 Apple 芯片 Mac 运行机器人服务，维护者用 macOS 控制台管理模型、共享范围和会话。团队成员只需打开企业微信，无需安装 AI Bridge 或单独登录 Codex。
+在企业微信里私聊 Codex，连续追问、查阅团队资料、处理表格并收取生成的文件。**只需维护者在一台 Mac 上安装，团队成员用企业微信就能提问。**
 
-[下载 v4.2.6 源码 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.6.zip) · [私聊用法](#chat) · [首次安装](#install) · [常见问题](#faq) · [升级与回退](docs/operations.md)
+**[下载 AI Bridge 4.2.6 安装包（macOS · DMG · 86.6 MiB）](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.6/AI-Bridge-4.2.6-macOS-arm64.dmg)** · [版本说明](https://github.com/HuangWua/ai-bridge/releases/tag/v4.2.6) · [SHA-256 校验文件](https://github.com/HuangWua/ai-bridge/releases/download/v4.2.6/SHA256SUMS.txt)
+
+适用于 **Apple 芯片 Mac、macOS 14 及以上版本**，仅供首次安装。已内置机器人服务、控制台和 Node.js，无需编译。已有安装请看[升级与回退](docs/operations.md)。
+
+[首次安装](#install) · [私聊用法](#chat) · [共享范围](#sharing) · [常见问题](#faq) · [从源码安装](#source)
+
+<a id="install"></a>
+## 首次安装
+
+请预留至少 3 GB 空间，用当前 Mac 用户登录 Codex，确认能正常对话。在企微后台创建支持长连接的智能机器人，先仅对自己可见。请勿让多台设备同时连接同一个机器人。
+
+> [!NOTE]
+> 安装器采用本地签名，未经 Apple Developer ID 签名和公证。macOS 可能阻止打开。请核对下载来源和校验值，参阅 [Apple 的说明](https://support.apple.com/zh-cn/102445)，不要关闭系统安全防护。
+
+1. **打开安装包。** 双击下载的 DMG，再双击「安装 AI Bridge」。点击「开始准备」，安装器会从 GitHub 下载并验证官方 Codex CLI。
+2. **连接企微。** 在本机输入 Bot ID 和 Bot Secret，点击「安装并连接」。完成后点击「打开 AI Bridge」，即可推出磁盘映像。请勿将凭据发到聊天或 Issue。
+3. **开启私聊。** 新装默认关闭私聊。在「运行概览」确认服务就绪后，前往「系统设置 → 企微与服务」开启「接收私聊消息」。
+4. **应用设置。** 进入「系统设置 → 变更与回滚」，点击「生成变更清单」和「确认应用」，核对后选择「应用并执行健康检查」。
+
+在企微私聊机器人，发送「记住这次测试的代号是蓝鲸」，收到回复后再问「刚才的代号是什么？」。能答出「蓝鲸」就说明收发和上下文续接都已跑通。
 
 ## 可以用它做什么
 
@@ -35,66 +54,8 @@
 /attachments only 按月份汇总订单金额，列出重复的订单号，生成 Excel 发给我。
 ```
 
-<a id="install"></a>
-## 在 Mac 上首次安装
-
-以下步骤由托管机器人的维护者执行。仓库提供服务和 SwiftUI 控制台源码，安装脚本会在目标 Mac 上构建并签名。**已有安装请直接看[维护手册中的升级步骤](docs/operations.md)**，不要重复运行首次安装。
-
-### 1. 准备环境和机器人
-
-| 需要准备 | 如何确认 |
-| --- | --- |
-| Apple 芯片 Mac | 在终端运行 `uname -m`，应显示 `arm64`。安装时不要使用 `sudo`。 |
-| Xcode 命令行工具 | `xcrun --find swiftc` 应返回路径。缺少时运行 `xcode-select --install`。 |
-| Node.js 和 npm | `node -v` 至少为 `v22.13.0`，`node -p process.arch` 应为 `arm64`，`npm -v` 能显示版本号。保持 Node 安装路径稳定，登录启动项会使用它。 |
-| Codex | 在同一 macOS 用户下登录 Codex，先确认可以正常对话。安装时需要访问 npm 和 GitHub Releases。 |
-| 企业微信智能机器人 | 创建支持长连接的机器人，准备好 Bot ID 和 Bot Secret。先只让自己可见，避免多台设备同时连接同一个机器人。 |
-
-### 2. 下载源码并检查构建
-
-[下载 v4.2.6 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.6.zip) 并解压。在终端输入 `cd`，按一下空格键，将解压后的文件夹拖入终端并按回车。
-
-也可以用 Git 获取同一版本。两种方式任选一种。
-
-```sh
-git clone --depth 1 --branch v4.2.6 https://github.com/HuangWua/ai-bridge.git ai-bridge
-cd ai-bridge
-```
-
-在源码目录运行检查。此时无需输入机器人凭据。
-
-```sh
-zsh install.command --check
-```
-
-看到「服务和控制台构建通过」即可继续。这一步会安装项目依赖、编译并验证本地签名，不会连接机器人或安装登录启动项。
-
-### 3. 安装服务和控制台
-
-在同一目录运行以下命令。
-
-```sh
-zsh install.command
-```
-
-按提示输入 `INSTALL`。脚本会准备并验证独立的 Codex CLI。随后依次输入 Bot ID 和 Bot Secret，每次按回车。输入时屏幕不会显示字符。请只在本机提示中输入凭据，不要把它们写进源码、聊天或 Issue。
-
-安装完成后打开控制台。
-
-```sh
-open "$HOME/Applications/AI Bridge.app"
-```
-
-### 4. 开启私聊并验证
-
-**新装默认关闭私聊。** 在控制台看到服务就绪后，还需要启用并应用设置。
-
-1. 在「运行概览」确认服务已就绪。在「系统设置 → 企微与服务」开启「接收私聊消息」。
-2. 进入「系统设置 → 变更与回滚」，依次点击「生成变更清单」和「确认应用」，核对后选择「应用并执行健康检查」。
-3. 在企微私聊发送「记住这次测试的代号是蓝鲸」，收到回复后再发「刚才的代号是什么？」。如果能答出「蓝鲸」，说明收发和上下文续接都已跑通。
-4. 如需验证文件交付，发一份包含「月份、订单号、金额」三列的模拟订单表，按上面的[附件示例](#chat)操作，确认收到的文件能打开、汇总结果正确。
-
-### 5. 按需开放团队能力
+<a id="sharing"></a>
+## 按需开放团队能力
 
 先用默认设置跑通私聊，再按团队需要调整「共享范围」。修改后同样要到「变更与回滚」应用。确认可共享的数据范围后，再到企微后台扩大可见成员范围。
 
@@ -115,9 +76,66 @@ open "$HOME/Applications/AI Bridge.app"
 
 **能看到机器人，发消息却没有回复？** 先检查「运行概览」和「系统设置 → 上线检查」，确认已应用私聊开关、当前成员在可见范围内，且没有另一台设备连接同一机器人。
 
-**聊天正常，为什么高级文件处理不可用？** 高级表格、图片和 PDF 处理依赖本机 Codex 文件工具环境中的 Python、Pandas、XlsxWriter、Pillow 和 pypdfium2。Office 预览另需配套 LibreOffice。运行 `zsh install.command --check` 可查看缺失提示。
+**聊天正常，为什么高级文件处理不可用？** 高级表格、图片和 PDF 处理依赖本机 Codex 文件工具环境中的 Python、Pandas、XlsxWriter、Pillow 和 pypdfium2。Office 预览另需配套 LibreOffice。从源码安装时，可以在源码目录运行 `zsh install.command --check` 查看缺失提示。
 
 **怎样升级或卸载？** 单独更新 Codex CLI 可在「Codex 与模型」操作。升级 AI Bridge、回退或卸载请看[安装与维护手册](docs/operations.md)。不要把另一台机器的 App、状态目录或凭据复制过来。
+
+<a id="source"></a>
+## 从源码安装（可选）
+
+使用 DMG 安装后无需再执行以下步骤。
+
+<details>
+<summary>展开查看 v4.2.6 源码下载、构建与安装步骤</summary>
+
+**1. 准备构建环境和机器人**
+
+| 需要准备 | 如何确认 |
+| --- | --- |
+| Apple 芯片 Mac | 在终端运行 `uname -m`，应显示 `arm64`。安装时不要使用 `sudo`。 |
+| Xcode 命令行工具 | `xcrun --find swiftc` 应返回路径。缺少时运行 `xcode-select --install`。 |
+| Node.js 和 npm | `node -v` 至少为 `v22.13.0`，`node -p process.arch` 应为 `arm64`，`npm -v` 能显示版本号。保持 Node 安装路径稳定，登录启动项会使用它。 |
+| Codex | 在同一 macOS 用户下登录 Codex，先确认可以正常对话。安装时需要访问 npm 和 GitHub Releases。 |
+| 企业微信智能机器人 | 创建支持长连接的机器人，准备好 Bot ID 和 Bot Secret。先只让自己可见，避免多台设备同时连接同一个机器人。 |
+
+**2. 下载源码并检查构建**
+
+[下载 v4.2.6 ZIP](https://github.com/HuangWua/ai-bridge/archive/refs/tags/v4.2.6.zip) 并解压。在终端输入 `cd`，按一下空格键，将解压后的文件夹拖入终端并按回车。
+
+也可以用 Git 获取同一版本。两种方式任选一种。
+
+```sh
+git clone --depth 1 --branch v4.2.6 https://github.com/HuangWua/ai-bridge.git ai-bridge
+cd ai-bridge
+```
+
+在源码目录运行检查。此时无需输入机器人凭据。
+
+```sh
+zsh install.command --check
+```
+
+看到「服务和控制台构建通过」即可继续。这一步会安装项目依赖、编译并验证本地签名，不会连接机器人或安装登录启动项。
+
+**3. 安装服务和控制台**
+
+在同一目录运行以下命令。
+
+```sh
+zsh install.command
+```
+
+按提示输入 `INSTALL`。脚本会准备并验证独立的 Codex CLI。随后依次输入 Bot ID 和 Bot Secret，每次按回车。输入时屏幕不会显示字符。请只在本机提示中输入凭据，不要把它们写进源码、聊天或 Issue。
+
+安装完成后打开控制台。
+
+```sh
+open "$HOME/Applications/AI Bridge.app"
+```
+
+服务就绪后，按[首次安装](#install)的第 3、4 步开启私聊并应用设置。
+
+</details>
 
 ---
 
