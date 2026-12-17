@@ -491,6 +491,50 @@ test("control service snapshots, previews and applies only the confirmed change 
   }
 });
 
+test("从空共享清单逐项确认，预览和应用都核对当前工具，撤销无需在线且确认不落盘", async t => {
+  const env = await fixture();
+  t.after(() => rm(env.directory, { recursive: true, force: true }));
+  const service = new FakeService();
+  const key = "notes/lookup", pin = "1".repeat(64), other = "2".repeat(64);
+  let active = pin;
+  const manager = new ConfigManager(env.configPath, { lifecycle: service, inventory: async draft => ({
+    capturedAt: new Date().toISOString(), sourceRevision: draft.revision, sourceDigest: canonicalDigest(draft), warnings: [],
+    items: [{ key, kind: "tools", name: "lookup", source: "notes", pluginId: "book@personal",
+      selected: true, verified: draft.members.sharing.tools[key] === active, route: "native", pin: active,
+      review: "插件未声明只读", requires: [], status: active === pin ? "原生" : "来源变化" }],
+  }) });
+  const control = new BridgeControlService(env.configPath, { service, config: manager });
+  const base = await manager.snapshot();
+  const draft = structuredClone(base.config);
+  draft.members.sharing.tools = { [key]: pin };
+  const request = { draft, expectedRevision: 1, expectedDigest: base.digest };
+  const preview = (reviewedToolPins?: string[]) =>
+    control.handle(parseControlRequest({ command: "preview", ...request, reviewedToolPins })) as ReturnType<typeof manager.preview>;
+  assert.throws(() => preview(["notes/lookup"]));
+  await assert.rejects(preview(), /单独确认/u);
+  await assert.rejects(preview([other]), /单独确认/u);
+  const checked = await preview([pin]);
+  assert.equal(checked.changes[0]?.risk, "high");
+  assert.deepEqual(checked.inventoryWarnings, [key + " · 插件未声明只读"]);
+  const apply = (reviewedToolPins?: string[]) => control.handle(parseControlRequest({
+    command: "apply", ...request, reviewedToolPins, confirmedChangeDigest: checked.changeDigest,
+  }));
+  await assert.rejects(apply(), /单独确认/u);
+  active = other;
+  await assert.rejects(apply([pin]), /来源变化/u);
+  assert.equal((await manager.snapshot()).config.revision, 1);
+  active = pin;
+  await apply([pin]);
+  const applied = await manager.snapshot();
+  assert.deepEqual(applied.config.members.sharing.tools, { [key]: pin });
+  assert.doesNotMatch(await readFile(env.configPath, "utf8"), /reviewedToolPins|插件未声明/u);
+  applied.config.members.sharing.tools = {};
+  await manager.apply(applied.config, 2, applied.digest);
+  const empty = await manager.snapshot();
+  assert.deepEqual(empty.config.members.sharing.tools, {});
+  await assert.rejects(manager.rollback(2, 3, empty.digest), /单独确认/u);
+});
+
 test("control service routes only fixed service actions", async () => {
   const env = await fixture();
   const service = new FakeService();

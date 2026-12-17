@@ -169,7 +169,7 @@ test("late start acknowledgement after member service restart cannot replay or f
   assert.equal(create.mock.callCount(), 1);
 });
 
-test("an unconfirmed engine exit holds the slot across users and restart until the recorded child disappears", async t => {
+for (const answered of [true, false]) test("an unconfirmed engine exit holds the slot across restart, answered=" + answered, async t => {
   const pid = 564321;
   let probe: "exists" | "EPERM" | "ESRCH" = "exists";
   t.mock.method(process, "kill", (candidate: number, signal: number) => {
@@ -189,6 +189,14 @@ test("an unconfirmed engine exit holds the slot across users and restart until t
   let failStop!: () => void;
   const stopping = new Promise<void>(resolve => { failStop = resolve; });
   let waiting = false;
+  if (!answered) {
+    const begin = agent.beginTurn.bind(agent);
+    agent.beginTurn = async options => {
+      if (agent.turnOptions.length) return begin(options);
+      agent.turnOptions.push(options);
+      throw new Error("synthetic missing answer");
+    };
+  }
   agent.stop = async () => {
     if (waiting) return;
     waiting = true;
@@ -205,6 +213,10 @@ test("an unconfirmed engine exit holds the slot across users and restart until t
   await new Promise(resolve => setImmediate(resolve));
   const first = db.latestTask("member")!;
   assert.equal(first.status, "NEEDS_RECONCILIATION");
+  assert.equal(first.resultText, answered ? "Fake Agent 已完成" : null);
+  const firstReplies = () => channel.deliveries.filter(d => d.kind === "reply-text"
+    && d.target.identity.senderIdentityId === "member" && d.markdown === "Fake Agent 已完成");
+  assert.equal(firstReplies().length, answered ? 1 : 0);
   assert.equal(creations, 1);
   probe = "EPERM";
   config.limits.maxConcurrentUsers = 3;
@@ -219,7 +231,8 @@ test("an unconfirmed engine exit holds the slot across users and restart until t
   probe = "ESRCH";
   await restartWith(engine);
   await waitFor(() => creations === 2 && !!db.latestTask("colleague")?.finishedAt);
-  assert.equal(db.getTask(first.id)?.status, "FAILED");
+  assert.equal(db.getTask(first.id)?.status, answered ? "SUCCEEDED" : "FAILED");
+  assert.equal(firstReplies().length, answered ? 1 : 0, "reconciliation must not resend a confirmed answer");
   assert.deepEqual(db.taskAuditDetail(first.id, "member.engine.exit_confirmed"), {});
   assert.equal(agent.turnOptions.length, 2);
   const second = db.latestTask("colleague")!;

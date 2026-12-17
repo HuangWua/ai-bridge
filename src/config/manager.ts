@@ -164,10 +164,10 @@ export class ConfigManager {
     return { config, digest: canonicalDigest(config) };
   }
 
-  async preview(draft: unknown, expectedRevision: number, expectedDigest: string): Promise<ConfigPreview> {
+  async preview(draft: unknown, expectedRevision: number, expectedDigest: string, reviewedToolPins?: readonly string[]): Promise<ConfigPreview> {
     const current = await loadConfig(this.configPath, { validatePaths: false });
     this.assertExpected(current, expectedRevision, expectedDigest);
-    return this.prepare(current, draft, expectedRevision);
+    return this.prepare(current, draft, expectedRevision, reviewedToolPins);
   }
 
   async inventoryConfig(draft: unknown, expectedRevision: number, expectedDigest: string): Promise<BridgeConfig> {
@@ -182,6 +182,7 @@ export class ConfigManager {
     expectedRevision: number,
     expectedDigest: string,
     confirmedChangeDigest?: string,
+    reviewedToolPins?: readonly string[],
   ): Promise<ConfigApplyResult> {
     const initial = await loadConfig(this.configPath, { validatePaths: false });
     this.assertExpected(initial, expectedRevision, expectedDigest);
@@ -191,7 +192,7 @@ export class ConfigManager {
       this.assertExpected(current, expectedRevision, expectedDigest);
       await assertInstallSettled(current.stateDir);
       await this.assertIdle(current.stateDir);
-      const preview = await this.prepare(current, draft, expectedRevision);
+      const preview = await this.prepare(current, draft, expectedRevision, reviewedToolPins);
       if (confirmedChangeDigest !== undefined && preview.changeDigest !== confirmedChangeDigest) {
         throw new Error("待应用的变更与已确认预览不一致，请重新预览");
       }
@@ -359,7 +360,8 @@ export class ConfigManager {
     return this.apply(draft, expectedRevision, expectedDigest);
   }
 
-  private async prepare(current: BridgeConfig, draft: unknown, expectedRevision: number): Promise<ConfigPreview> {
+  private async prepare(current: BridgeConfig, draft: unknown, expectedRevision: number,
+    reviewedToolPins?: readonly string[]): Promise<ConfigPreview> {
     const candidate = await this.normalizeDraft(current, draft, expectedRevision, true);
     const changes = diffConfigs(current, candidate);
     const configurationWarnings: string[] = [];
@@ -367,7 +369,7 @@ export class ConfigManager {
     if (needsInventory(current, candidate)) {
       if (!this.options.inventory) throw new Error("启用 Skill 或 MCP 前必须先完成 Codex 能力清单验证");
       const inventory = await this.options.inventory(candidate);
-      const { errors, warnings } = validateCapabilitySelections(candidate, inventory, current);
+      const { errors, warnings } = validateCapabilitySelections(candidate, inventory, current, reviewedToolPins);
       inventoryWarnings = [...inventory.warnings, ...warnings];
       if (errors.length > 0) throw new Error(errors.join("；"));
     }

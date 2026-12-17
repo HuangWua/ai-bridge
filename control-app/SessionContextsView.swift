@@ -847,7 +847,7 @@ private struct ConversationReceiptRow: View {
             if reply.status == "WAITING_INPUT", let expiry = reply.expiresMs {
                 Text("追问 \(PrivateChatSummary.receiptLabel(reply.textReceipt)) · 自动接续至 \(stamp(expiry))")
             } else {
-                Text("正文 \(PrivateChatSummary.receiptLabel(reply.textReceipt)) · 整体交付 \(PrivateChatSummary.receiptLabel(reply.delivery))")
+                Text(reply.receiptSummary)
             }
             ForEach(reply.files) { file in
                 Divider()

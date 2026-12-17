@@ -50,21 +50,32 @@ export function originDigest(server: McpServerStatus) {
 const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
 
+export function toolSettings(config: Record<string, unknown>, name: string) {
+  const rules = record(config.tools);
+  const rule = record(rules[name]);
+  const mode = rule.approval_mode ?? config.default_tools_approval_mode;
+  const valid = (config.tools == null || config.tools === rules) && (rules[name] == null || rules[name] === rule)
+    && (config.enabled == null || config.enabled === true) && (rule.enabled == null || rule.enabled === true)
+    && (config.enabled_tools == null || Array.isArray(config.enabled_tools) && config.enabled_tools.includes(name))
+    && (config.disabled_tools == null || Array.isArray(config.disabled_tools) && !config.disabled_tools.includes(name));
+  return { valid, mode, rule };
+}
+
 // Compare the selected registration and tool policy only. Never return
 // commands, arguments, credentials or the user's effective configuration.
 export function registration(raw: Record<string, unknown>, server: string, pluginId: string | null, name: string) {
   const source = pluginId ? record(record(raw.plugins)[pluginId]) : raw;
   const config = record(record(source.mcp_servers)[server]);
-  const rule = record(record(config.tools)[name]);
-  const mode = rule.approval_mode ?? config.default_tools_approval_mode;
-  const inheritedPrompt = mode === "prompt" && rule.approval_mode == null && !pluginId;
-  const valid = source.enabled !== false && config.enabled !== false && rule.enabled !== false
-    && (config.enabled_tools == null || Array.isArray(config.enabled_tools) && config.enabled_tools.includes(name))
-    && (config.disabled_tools == null || Array.isArray(config.disabled_tools) && !config.disabled_tools.includes(name));
+  const { rule, mode, valid } = toolSettings(config, name);
+  // config/read can omit a fresh server's default mode. Only a known enabled
+  // registration can inherit it. An explicit per-tool rule always wins.
+  const enabledSource = pluginId ? source.enabled === true
+    : config.enabled === true && (typeof config.command === "string" || typeof config.url === "string");
+  const inheritedPrompt = rule.approval_mode == null && (mode === "prompt" || (enabledSource && mode === undefined));
   const pin = canonicalDigest({ server, pluginId, name, mode: inheritedPrompt ? "approve" : mode,
     rule: inheritedPrompt ? { ...rule, approval_mode: "approve" } : rule, command: config.command,
     args: config.args, cwd: config.cwd, url: config.url, transport: config.transport, envVars: config.env_vars });
-  return { valid, mode, pin, inheritedPrompt };
+  return { valid: source.enabled !== false && valid, mode, pin, inheritedPrompt };
 }
 
 export function assertRegistration(raw: Record<string, unknown>, policy: MemberToolPolicy) {
@@ -120,22 +131,23 @@ export function memberStartupArgs(policy: MemberToolPolicy): string[] {
     if (!memberPluginId.test(id)) throw new MemberPolicyMismatch("registration");
     if (!plugins.has(id)) settings.push("plugins." + id + ".enabled=false");
   }
+  for (const t of policy.tools) if (t.serviceRead
+    && !policy.servers.some(s => s.name === t.server && s.pluginId === t.pluginId)) throw new MemberPolicyMismatch("registration");
   for (const { name, pluginId } of policy.servers) {
     if (!serverId.test(name) || name === taskServer || (pluginId && !memberPluginId.test(pluginId)))
       throw new MemberPolicyMismatch("registration");
     if (pluginId && !plugins.has(pluginId)) continue;
     const prefix = (pluginId ? "plugins." + pluginId + "." : "") + "mcp_servers." + name + ".";
-    const enabled = policy.tools.filter(t => t.server === name && t.pluginId === pluginId).map(t => t.name);
+    const enabled = policy.tools.filter(t => t.server === name && t.pluginId === pluginId);
     if (!enabled.length) settings.push(prefix + "enabled=false");
     else {
-      settings.push(prefix + "enabled_tools=" + JSON.stringify(enabled));
+      settings.push(prefix + "enabled_tools=" + JSON.stringify(enabled.map(t => t.name)));
       if (!pluginId) settings.push(prefix + 'startup_readiness="connection"');
+      for (const t of enabled) if (t.serviceRead) {
+        if (t.key !== name + "/" + t.name || !serverId.test(t.name)) throw new MemberPolicyMismatch("registration");
+        settings.push(prefix + "tools." + t.name + '.approval_mode="approve"');
+      }
     }
-  }
-  for (const t of policy.tools) if (t.serviceRead) {
-    if (t.pluginId || t.key !== t.server + "/" + t.name || !serverId.test(t.server) || !serverId.test(t.name))
-      throw new MemberPolicyMismatch("registration");
-    settings.push("mcp_servers." + t.server + ".tools." + t.name + '.approval_mode="approve"');
   }
   const selected = new Set(policy.skills.map(s => s.path));
   const paths = new Set([...policy.skillPaths, ...selected]);

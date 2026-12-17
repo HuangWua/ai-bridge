@@ -1,6 +1,6 @@
 import path from "node:path";
 import { DeliveryFailure, deliveryFailureKind, type ChannelAdapter, type ReplyDeliveryTarget } from "../channels/types.js";
-import type { BridgeConfig } from "../config/schema.js";
+import { WECOM_STREAM_HARD_LIMIT_BYTES, type BridgeConfig } from "../config/schema.js";
 import type { DeliveryStatus, TaskRecord } from "../domain/types.js";
 import type { ArtifactRecord, BridgeDatabase } from "../storage/database.js";
 import { conversationResult, deliveryNotice, fileFailureText } from "../presentation/conversation.js";
@@ -14,6 +14,7 @@ import { memberDeliveryAllowed, ownedMemberTask } from "./target.js";
 import { trackedSend } from "./tracker.js";
 
 type Item = ArtifactRecord | null;
+export const FILE_SAVE_FAILED = "FILE_SAVE_FAILED";
 export function resultIntent(task: TaskRecord, file: Item) {
   const prefix = task.id + (task.inputRevision ? ":reply:" + task.inputRevision : "");
   return prefix + (file ? ":file:" + file.id : ":final");
@@ -22,8 +23,19 @@ const text = (task: TaskRecord, files: ArtifactRecord[]) => {
   const hasFullText = files.some(f => path.basename(f.safePath) === "result.md");
   // Reuse the persisted delivery decision. Changing the threshold cannot
   // create a new file or drop an existing one during recovery or collection.
-  return conversationResult(task.resultText ?? task.phase, files.length, { hasFullText }).payload;
+  const warning = task.errorText === FILE_SAVE_FAILED ? "\n\n有文件未能保存，因此未随答复发出。" : "";
+  return conversationResult(task.resultText ?? task.phase, files.length, {
+    hasFullText, allowFile: hasFullText, inlineMaxBytes: WECOM_STREAM_HARD_LIMIT_BYTES - Buffer.byteLength(warning),
+  }).payload + warning;
 };
+
+// Include explicit collection, but never confuse a file notice with the body.
+export function memberBodyReceipt(db: BridgeDatabase, task: TaskRecord) {
+  const body = resultIntent(task, null);
+  return db.db.prepare(`SELECT outcome FROM delivery_attempts
+    WHERE task_id=? AND input_revision=? AND artifact_id IS NULL AND (intent_id=? OR instr(intent_id,?)=1)
+    ORDER BY outcome='ACKED' DESC,outcome='UNCERTAIN' DESC,rowid DESC LIMIT 1`).get(task.id, task.inputRevision ?? 0, body, body + ":manual:")?.outcome;
+}
 
 // The same result is projected after live replies, outbox sends and manual
 // requests. A failed notice never changes the original result.
@@ -31,16 +43,13 @@ export function refreshMemberDelivery(db: BridgeDatabase, task: TaskRecord) {
   const current = db.getTask(task.id);
   if (!current || current.inputRevision !== task.inputRevision || current.status !== task.status) return;
   const revision = task.inputRevision ?? 0;
-  const files = task.status === "SUCCEEDED" ? db.listArtifacts(task.id) : [];
-  const body = resultIntent(task, null);
-  const result = db.db.prepare(`SELECT outcome FROM delivery_attempts
-    WHERE task_id=? AND input_revision=? AND artifact_id IS NULL AND (intent_id=? OR instr(intent_id,?)=1)
-    ORDER BY outcome='ACKED' DESC,outcome='UNCERTAIN' DESC,rowid DESC LIMIT 1`).get(task.id, revision, body, body + ":manual:");
+  const files = task.status === "SUCCEEDED" || task.status === "NEEDS_RECONCILIATION" && task.resultText ? db.listArtifacts(task.id) : [];
+  const receipt = memberBodyReceipt(db, task);
   const pending = db.db.prepare(`SELECT 1 FROM outbox WHERE task_id=? AND input_revision=?
     AND instr(intent_id,':file-notice')=0 AND (status IN ('PENDING','SENDING') OR (status='FAILED' AND attempts<8)) LIMIT 1`).get(task.id, revision);
-  const status: DeliveryStatus = result?.outcome === "UNCERTAIN" || files.some(f => f.deliveryStatus === "UNCERTAIN") ? "UNCERTAIN"
-    : pending ? "PENDING" : (result?.outcome === "ACKED" || db.hasAckedSend(resultIntent(task, null)))
-      && files.every(file => file.deliveryStatus === "DELIVERED") ? "DELIVERED" : "FAILED";
+  const status: DeliveryStatus = receipt === "UNCERTAIN" || files.some(f => f.deliveryStatus === "UNCERTAIN") ? "UNCERTAIN"
+    : pending ? "PENDING" : (receipt === "ACKED" || db.hasAckedSend(resultIntent(task, null)))
+      && current.errorText !== FILE_SAVE_FAILED && files.every(file => file.deliveryStatus === "DELIVERED") ? "DELIVERED" : "FAILED";
   if (current.deliveryStatus !== status) db.updateTask(task.id, { deliveryStatus: status });
 }
 
@@ -123,7 +132,7 @@ export class MemberDelivery {
               attemptId, intent.intentId, () => this.current(task));
             requireAccepted(await this.channel.send({ kind: "reply-file", target, tracking, file }));
           } else {
-            const markdown = mode === "text" ? conversationResult(task.resultText ?? task.phase, 0).payload : text(task, files);
+            const markdown = text(task, mode === "text" ? [] : files);
             if (stream) await reporter.finishPayload(markdown);
             else requireAccepted(await this.channel.send({ kind: "reply-text", target, tracking, markdown }));
           }

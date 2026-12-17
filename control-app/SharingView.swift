@@ -2,140 +2,347 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum SharingPage: String, CaseIterable {
-    case skills = "技能", tools = "工具与插件", general = "通用能力"
-    var kind: SharingKind { self == .skills ? .skills : .tools }
+enum SharingPage: String, CaseIterable {
+    case tools = "工具与插件", skills = "技能", general = "通用能力"
+}
+
+struct SharingNavigation {
+    var page = SharingPage.tools
+    var tools = SharingListState()
+    var skills = SharingListState()
+    // Temporary source lookup. Leave both normal lists and their anchors untouched.
+    var lookup: SharingKind?
+    var results = SharingListState()
+
+    var current: SharingPage {
+        guard let lookup else { return page }
+        return lookup == .tools ? .tools : .skills
+    }
+
+    mutating func locate(_ kind: SharingKind, source: String, key: String = "") {
+        results = SharingListState(query: SharingQuery(search: key, source: source))
+        lookup = kind
+    }
+}
+
+struct SharingListState {
+    var query = SharingQuery()
+    var folded: [String: Bool] = [:]
+
+    func isFolded(_ group: SharingGroup) -> Bool {
+        folded[group.id] ?? (group.commonFailure != nil && query.search.isEmpty && !query.selectedOnly && query.filter != .changed)
+    }
+
+    // Updating the current row while scrolling must not redraw the whole console.
+    final class Anchor {
+        var row: (id: String, source: String, point: UnitPoint)?
+    }
+    let anchor = Anchor()
 }
 
 struct SharingView: View {
     @ObservedObject var store: BridgeStore
+    @Binding var navigation: SharingNavigation
     let review: () -> Void
-    @State private var page = SharingPage.tools
-    @State private var search = ""
-    @State private var selectedOnly = false
-    @State private var unavailableOnly = false
     @State private var choosingFolders = false
     @State private var checking = false
     @State private var access: MemberAccess?
     @State private var failure: String?
+    @State private var showingHelp = false
+    @State private var showingSource = false
+    @State private var showingWarnings = false
+    @State private var showingAccess = false
 
-    private var kind: SharingKind { page.kind }
-    private var selected: [String: String] { kind.selections(store.draft) }
-    private var applied: [String: String] { kind.selections(store.snapshot?.config) }
-    private var missing: [String: [String]] {
-        store.inventoryIsCurrent ? store.inventory?.missingDependencies(in: store.draft) ?? [:] : [:]
+    private var scanFailed: Bool { store.inventory == nil && store.inventoryRefreshWarning != nil }
+    private var firstShare: Bool {
+        SharingKind.allCases.allSatisfy { $0.selections(store.snapshot?.config).isEmpty }
     }
-    private var rows: [SharingItem] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let selection = selected
-        let missing = self.missing
-        return store.sharedItems(kind).filter { row in
-            (!selectedOnly || selection[row.key] != nil)
-            && (!unavailableOnly || !row.canSelect || (selection[row.key] != nil && selection[row.key] != row.pin)
-                || missing[row.id] != nil || access?.unavailable.contains(row.key) == true)
-            && (query.isEmpty || [row.key, row.pluginId, row.status, row.method, missing[row.id]?.joined(separator: " ")].compactMap { $0 }
-                .contains { $0.localizedCaseInsensitiveContains(query) })
-        }
+    private var needsSetup: Bool {
+        store.inventory?.items.isEmpty != false && firstShare
+            && SharingKind.allCases.allSatisfy { $0.selections(store.draft).isEmpty }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    PageHeader(title: "共享范围", subtitle: "所有私聊使用同一范围。Codex 自主选择已共享的技能和工具。")
-                    Spacer()
-                    if store.hasChanges { Button("查看变更", action: review).buttonStyle(.borderedProminent) }
-                }
-                HStack {
-                    Picker("共享类别", selection: $page) {
-                        ForEach(SharingPage.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                categories
+                if navigation.current != .general && needsSetup {
+                    setup
+                } else if let kind = navigation.lookup {
+                    catalog(kind, state: $navigation.results)
+                } else {
+                    switch navigation.page {
+                    case .tools: catalog(.tools, state: $navigation.tools)
+                    case .skills: catalog(.skills, state: $navigation.skills)
+                    case .general: ScrollView { general }
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
-                    Spacer()
-                    Text("草稿 · \(SharingKind.skills.selections(store.draft).count) 个技能，\(SharingKind.tools.selections(store.draft).count) 个工具")
-                        .font(.callout).foregroundStyle(AppPalette.slate)
-                }
-                if page == .general { general }
-                else {
-                    controls
-                    if page == .skills { source }
-                    catalog
                 }
             }
-            .consolePagePadding()
+            .disabled(store.draft == nil || store.draftConflict || checking || store.isBusy)
+            footer
         }
-        .disabled(store.draft == nil || store.draftConflict || checking)
-        .onChange(of: page) { _, _ in search = ""; selectedOnly = false; unavailableOnly = false }
-        .onChange(of: store.revision) { _, _ in access = nil; failure = nil }
+        .padding(.horizontal, 20).padding(.top, 18)
+        .onChange(of: store.snapshot?.digest) { _, _ in
+            access = nil
+            failure = nil
+            showingAccess = false
+            navigation.lookup = nil
+        }
     }
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button { Task { access = nil; failure = nil; await store.refreshInventory() } } label: {
-                    Label("刷新本机清单", systemImage: "arrow.clockwise")
-                }
-                .disabled(store.inventoryRefreshing)
-                Button { Task { await verify() } } label: {
-                    Label("核对已生效范围", systemImage: "checkmark.shield")
-                }
-                .disabled(store.snapshot?.config.value(at: ["members", "enabled"])?.boolValue != true)
-                if store.inventoryRefreshing || checking { ProgressView().controlSize(.small) }
-                Spacer()
-                if store.inventoryIsCurrent, let inventory = store.inventory {
-                    Text("发现 \(inventory.items.filter { $0.kind == kind }.count) 项 · \(BridgeDateTimeFormat.localShort(inventory.capturedAt))")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Text("刷新可能连接本机来源。核对时只创建只读临时线程，不提交模型回合。勾选后请预览并应用草稿。")
-                .font(.callout).foregroundStyle(AppPalette.slate)
-            if kind == .tools {
-                Text("所有私聊成员共用来源账号的可读范围。工具说明更新会自动生效。带有单独确认提示的工具不会被批量选中。")
-                    .font(.callout).foregroundStyle(AppPalette.amber)
-            } else {
-                Text("技能正文和已授权文档更新后可继续使用。来源、调用方式、依赖或可读文件范围变化时，请重新确认受影响的技能。")
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("共享范围").font(.system(size: 24, weight: .bold)).foregroundStyle(AppPalette.navy)
+                Text("所有私聊成员共用，读取范围由来源账号决定。")
                     .font(.callout).foregroundStyle(AppPalette.slate)
             }
-            if let access {
-                Text("已应用范围 · 普通私聊线程可见 \(access.skills.count) 个技能、\(access.tools.count) 个工具 · \(BridgeDateTimeFormat.localShort(access.checkedAt))")
-                    .foregroundStyle(AppPalette.teal)
-                if !access.unavailable.isEmpty {
-                    Text("已选但未通过核对 · " + access.unavailable.joined(separator: "、"))
-                        .font(.callout).foregroundStyle(AppPalette.amber)
+            Spacer(minLength: 0)
+            if navigation.current != .general && !needsSetup {
+                if checking || store.inventoryRefreshing { ProgressView().controlSize(.small) }
+                refreshButton
+                Button { Task { await verify() } } label: {
+                    Label("核对已生效", systemImage: "checkmark.shield")
                 }
-                Text("普通私聊始终提供已核对的只读工具，由 Codex 自主选用。须点名的技能另计。最近 500 次调用只记录工具是否返回。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let failure { InlineNotice(icon: "exclamationmark.triangle", text: failure, tone: .warning) }
-            if let warning = store.inventoryRefreshWarning { Text(warning).foregroundStyle(AppPalette.amber) }
-            else if let warnings = store.inventory?.warnings, !warnings.isEmpty {
-                Text(warnings.joined(separator: "\n")).foregroundStyle(AppPalette.amber)
-            }
-            HStack {
-                TextField("搜索名称、来源或状态", text: $search).textFieldStyle(.roundedBorder)
-                Toggle("只看已选", isOn: $selectedOnly)
-                Toggle("只看异常", isOn: $unavailableOnly)
+                .disabled(store.snapshot?.config.value(at: ["members", "enabled"])?.boolValue != true)
+                .help("只核对已应用的配置。创建临时只读线程，不包含未应用的草稿。")
             }
         }
-        .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var refreshButton: some View {
+        Button {
+            access = nil
+            failure = nil
+            Task { await store.refreshInventory() }
+        } label: { Label(scanFailed ? "重试刷新" : "刷新清单", systemImage: "arrow.clockwise") }
+        .disabled(store.inventoryRefreshing).help("重新发现本机 Codex 能力，可能连接来源")
+    }
+
+    private var setup: some View {
+        let title = scanFailed ? "清单刷新失败" : store.inventoryIsCurrent ? "没有发现可共享的能力"
+            : store.hasScannedInventory ? "清单已失效，请重新刷新" : "先发现本机的工具和技能"
+        let warnings = store.inventory?.warnings ?? [store.inventoryRefreshWarning].compactMap { $0 }
+        return VStack(spacing: 12) {
+            Image(systemName: scanFailed ? "exclamationmark.triangle" : "square.stack.3d.up")
+                .font(.largeTitle).foregroundStyle(scanFailed ? AppPalette.amber : AppPalette.blue)
+                .accessibilityHidden(true)
+            Text(title).font(.title3.bold()).foregroundStyle(AppPalette.navy)
+            if !warnings.isEmpty {
+                ScrollView { Text(warnings.joined(separator: "\n")).textSelection(.enabled) }
+                    .frame(maxHeight: 86)
+            } else if store.inventoryIsCurrent {
+                Text("请在本机 Codex 中检查来源是否已启用，然后再试。")
+            }
+            Text("刷新可能连接来源或要求登录。选择只会修改草稿，预览并应用后才会共享。")
+                .font(.callout).foregroundStyle(AppPalette.slate)
+            if store.inventoryRefreshing { ProgressView() }
+            else { refreshButton.buttonStyle(.borderedProminent).controlSize(.large) }
+        }
+        .multilineTextAlignment(.center).frame(maxWidth: 410).padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(AppPalette.line) }
+    }
+
+    private var categories: some View {
+        HStack(spacing: 16) {
+            ForEach(SharingPage.allCases, id: \.self) { page in
+                let active = navigation.current == page
+                Button { navigation.lookup = nil; navigation.page = page } label: {
+                    HStack(spacing: 5) {
+                        Text(page.rawValue)
+                        if page != .general, store.inventoryIsCurrent, let items = store.inventory?.items {
+                            Text("\(items.filter { $0.kind == (page == .tools ? .tools : .skills) }.count)")
+                                .font(.caption).monospacedDigit()
+                        }
+                    }
+                    .fontWeight(active ? .semibold : .regular)
+                    .foregroundStyle(active ? AppPalette.blue : AppPalette.slate)
+                    .padding(.vertical, 7).contentShape(Rectangle())
+                    .overlay(alignment: .bottom) { if active { Capsule().fill(AppPalette.blue).frame(height: 2) } }
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+            if navigation.current == .skills {
+                Button("技能目录") { showingSource = true }
+                    .popover(isPresented: $showingSource) { source.frame(width: 390).padding() }
+            }
+            if navigation.current != .general {
+                Button { showingHelp = true } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "info.circle")
+                        if store.inventoryIsCurrent, let date = store.inventory?.capturedAt {
+                            Text("已刷新 \(BridgeDateTimeFormat.localShort(date)) ·")
+                        }
+                        Text("使用说明")
+                    }
+                    .font(.caption).foregroundStyle(AppPalette.slate)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showingHelp) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("从发现到生效").font(.headline)
+                        Text("刷新清单会发现本机能力，可能连接来源。选择只改草稿，预览并应用后再核对正式范围。")
+                        Text("Codex 自主选用已共享的技能和工具。工具说明、技能正文和已授权文档更新会自动生效，来源、权限或依赖变化时请重新确认。")
+                        Text("需单独确认的工具不会批量加入。确认后机器人可免询问调用，共用上游账号的可读范围。").foregroundStyle(AppPalette.amber)
+                    }.frame(width: 340, alignment: .leading).padding()
+                }
+            }
+        }
+    }
+
+    private func catalog(_ kind: SharingKind, state: Binding<SharingListState>) -> some View {
+        let missing = kind == .skills && store.inventoryIsCurrent ? store.inventory?.missingDependencies(in: store.draft) : nil
+        let catalog = SharingCatalog(kind: kind, items: store.sharedItems(kind), draft: store.draft,
+                                     applied: store.snapshot?.config, missing: missing ?? [:],
+                                     access: access, query: state.wrappedValue.query)
+        return VStack(spacing: 0) {
+            if navigation.lookup != nil {
+                HStack {
+                    Button { navigation.lookup = nil } label: {
+                        Label("返回" + navigation.page.rawValue, systemImage: "chevron.backward")
+                    }.buttonStyle(.bordered).controlSize(.small)
+                    Text("临时查看来源，返回后保留原来的筛选和位置。")
+                        .font(.callout).foregroundStyle(AppPalette.slate)
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.top, 9)
+            }
+            SharingFilters(catalog: catalog, query: state.query)
+            messages(catalog)
+            Divider()
+            SharingList(store: store, catalog: catalog, state: state) { source in
+                navigation.locate(.tools, source: source)
+            }
+        }
+        .background(AppPalette.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(AppPalette.line) }
+    }
+
+    @ViewBuilder private func messages(_ catalog: SharingCatalog) -> some View {
+        if let access {
+            Button { showingAccess = true } label: {
+                HStack {
+                    Text("正式核对 · 线程可见 \(access.tools.count) 个工具、\(access.skills.count) 个技能")
+                    if !access.unavailable.isEmpty {
+                        Text("\(access.unavailable.count) 项未通过").foregroundStyle(AppPalette.amber)
+                    }
+                    Spacer()
+                    Text("查看详情")
+                }.padding(.horizontal, 14).padding(.vertical, 7).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).font(.callout)
+            .foregroundStyle(access.unavailable.isEmpty ? AppPalette.teal : AppPalette.navy)
+            .background(access.unavailable.isEmpty ? AppPalette.tealSoft : AppPalette.amberSoft)
+            .popover(isPresented: $showingAccess) {
+                SharingCheckDetails(access: access, store: store) { kind, key in
+                    showingAccess = false
+                    let source = key.split(separator: "/", maxSplits: 1).first.map(String.init) ?? key
+                    navigation.locate(kind, source: source, key: key)
+                }
+            }
+        }
+        let unavailable = store.inventoryIsCurrent ? catalog.unavailableReasons : []
+        let warnings = [failure, scanFailed ? store.inventoryRefreshWarning : nil].compactMap { $0 }
+            + (store.inventory?.warnings ?? []) + unavailable
+        if let first = warnings.first {
+            Button { showingWarnings = true } label: {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle")
+                    Text(failure != nil ? "正式核对未完成 · \(first)" : scanFailed ? "清单刷新失败 · \(first)"
+                         : !unavailable.isEmpty ? "本类全部来源暂不可用，已选项仍可移除。" : first)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text("查看原因").fixedSize()
+                }.padding(.horizontal, 14).padding(.vertical, 7).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).font(.callout).foregroundStyle(AppPalette.amber).background(AppPalette.amberSoft)
+            .popover(isPresented: $showingWarnings) {
+                ScrollView { Text(warnings.joined(separator: "\n\n")).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(width: 380, height: 180).padding()
+            }
+        } else if !store.inventoryIsCurrent && !catalog.sources.isEmpty && !store.draftConflict {
+            hint("当前只列出已有选择，可移除。新增或重新确认前，请先刷新清单。")
+        } else if store.inventoryIsCurrent && !catalog.sources.isEmpty && firstShare {
+            hint("首次共享时，勾选只会修改草稿。请先核实只读权限，再预览和应用。")
+        }
+    }
+
+    private func hint(_ message: String) -> some View {
+        Label(message, systemImage: "info.circle").font(.callout)
+            .foregroundStyle(AppPalette.navy).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 7).background(AppPalette.blueSoft)
+    }
+
+    private func selectionSummary(_ kind: SharingKind) -> String {
+        let old = kind.selections(store.snapshot?.config).count
+        let new = kind.selections(store.draft).count
+        return (kind == .tools ? "工具 " : "技能 ") + (old == new ? "\(new)" : "\(old) → \(new)")
+    }
+
+    private var footer: some View {
+        let changes = store.sharingChanges
+        let total = changes.total
+        let summary = [("待添加", changes.added), ("待移除", changes.removed), ("待更新", changes.updated),
+                       ("其他设置", changes.other)].compactMap { $1 > 0 ? "\($0) \($1)" : nil }.joined(separator: " · ")
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(selectionSummary(.tools) + "　" + selectionSummary(.skills))
+                    .fontWeight(.semibold).monospacedDigit().foregroundStyle(AppPalette.navy)
+                if store.draftConflict {
+                    Text("正式配置已更新，草稿已保留。请到变更与回滚处理冲突。")
+                        .font(.callout).foregroundStyle(AppPalette.red)
+                } else {
+                    Text(total == 0 ? "草稿与已应用配置一致" : "正式 → 草稿 · " + summary)
+                        .font(.caption).foregroundStyle(AppPalette.slate)
+                }
+            }
+            Spacer(minLength: 0)
+            if let first = store.lastSharingAddition.first {
+                CompactActionButton("撤销新增 \(store.lastSharingAddition.count) 项", systemImage: "arrow.uturn.backward") {
+                    store.undoSharingAddition()
+                }
+                .help("仅撤销上一次在 \(first.kind.title) 中批量添加的 \(first.source) 项目")
+                .disabled(checking || store.isBusy || store.draftConflict)
+            }
+            Button(action: review) {
+                Label(store.draftConflict ? "处理草稿冲突" : total == 0 ? "查看草稿" : "查看草稿 · 共 \(total) 项",
+                      systemImage: "pencil.and.list.clipboard")
+            }
+            .buttonStyle(.borderedProminent).tint(store.draftConflict ? AppPalette.red : AppPalette.blue)
+            .disabled(!store.hasChanges || store.isBusy || checking)
+        }.padding(.vertical, 11)
     }
 
     private func verify() async {
         checking = true
         failure = nil
         access = nil
+        let digest = store.snapshot?.digest
         defer { checking = false }
-        do { access = try await store.readConsole("memberAccess", as: MemberAccess.self) }
-        catch { failure = error.localizedDescription }
+        do {
+            let result = try await store.readConsole("memberAccess", as: MemberAccess.self)
+            if store.snapshot?.digest == digest { access = result }
+        } catch {
+            if store.snapshot?.digest == digest { failure = error.localizedDescription }
+        }
     }
 
     private var source: some View {
         let root = store.stringValue(["members", "sharing", "skillRoot"])
-        return DisclosureGroup("额外的技能发现目录") {
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("额外的技能发现目录").font(.headline)
             HStack {
                 Text(root.isEmpty ? "使用本机 Codex 已发现的技能" : root)
                     .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 Spacer()
+                #if BRIDGE_PREVIEW
+                Button("使用示例目录") { store.setSkillRoot("/Example/Skills") }
+                #else
                 Button("选择目录…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
@@ -143,101 +350,11 @@ struct SharingView: View {
                     panel.allowsMultipleSelection = false
                     if panel.runModal() == .OK, let url = panel.url { store.setSkillRoot(url.resolvingSymlinksInPath().path) }
                 }
+                #endif
                 if !root.isEmpty { Button("移除") { store.setSkillRoot(nil) } }
             }
             Text("此处只用于发现技能。变更后请重新刷新。目录读取权限在通用能力中另行选择。")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-        }.disclosureGroupStyle(ConsoleDisclosureStyle())
-    }
-
-    @ViewBuilder private var catalog: some View {
-        let groups = Dictionary(grouping: rows, by: \.source)
-        let missing = self.missing
-        if groups.isEmpty {
-            let scanned = store.inventoryIsCurrent
-            SectionCard(title: scanned ? "没有匹配的能力" : "尚未刷新本机清单") {
-                Text(scanned ? "可以调整搜索条件，或在 Codex 中检查来源是否已启用。" : "刷新后可从当前 Mac 的 Codex 中选择要共享的能力。")
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(groups.keys.sorted(), id: \.self) { name in
-                    if let items = groups[name] { group(name, items, missing) }
-                }
-            }
-        }
-    }
-
-    private func group(_ name: String, _ items: [SharingItem], _ missing: [String: [String]]) -> some View {
-        let selection = selected
-        let additions = items.filter { $0.canSelectInBulk && selection[$0.key] == nil }
-        let removals = items.filter { selection[$0.key] != nil }
-        let stale = removals.filter { $0.canSelectInBulk && $0.pin != selection[$0.key] }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(name).font(.headline).foregroundStyle(AppPalette.navy).lineLimit(2)
-                Text("\(removals.count) / \(items.count)").foregroundStyle(.secondary).monospacedDigit()
-                Spacer()
-                if !stale.isEmpty {
-                    Button("重新确认 \(stale.count) 项") { store.chooseShared(stale, enabled: true, reconfirm: true) }
-                        .accessibilityLabel("重新确认 \(name) 当前可见的 \(stale.count) 个已选变更项，仅更新草稿")
-                }
-                Button("选择可见项") { store.chooseShared(additions, enabled: true) }
-                    .disabled(additions.isEmpty).accessibilityLabel("选择 \(name) 当前可见的 \(additions.count) 项")
-                Button("撤销可见项") { store.chooseShared(removals, enabled: false) }
-                    .disabled(removals.isEmpty).accessibilityLabel("撤销 \(name) 当前可见的 \(removals.count) 项")
-            }.padding(.bottom, 6)
-            ForEach(items) { item in
-                Divider()
-                choice(item, pin: selection[item.key], missing: missing[item.id] ?? [])
-            }
-        }.padding(16).background(.white, in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func choice(_ item: SharingItem, pin: String?, missing: [String]) -> some View {
-        let visible = (kind == .skills ? access?.skills : access?.tools)?.contains(item.key) == true
-        let changed = pin != applied[item.key]
-        let stale = pin != nil && item.pin != pin
-        let last = kind == .tools ? access?.calls.first(where: { $0.key == item.key }) : nil
-        let binding = Binding(get: { pin != nil }, set: { store.chooseShared([item], enabled: $0) })
-        return HStack {
-            SharedChoiceRow(title: "共享 \(item.key)，\(item.review ?? item.status)", selected: binding,
-                            available: pin != nil || item.canSelectInBulk) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.name).font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                        if let plugin = item.pluginId, plugin != item.source { Text(plugin).font(.caption).foregroundStyle(.secondary) }
-                        if !item.canSelect || stale {
-                            Text(stale && item.pin != nil ? "共享范围或来源已变更，请复核后重新确认" : item.status)
-                                .font(.callout).foregroundStyle(AppPalette.amber)
-                        }
-                        if let review = item.review {
-                            Text(review).font(.callout).foregroundStyle(AppPalette.amber).fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !missing.isEmpty {
-                            Text("草稿缺少依赖 · " + missing.joined(separator: "、"))
-                                .font(.callout).foregroundStyle(AppPalette.amber)
-                        } else if !item.requires.isEmpty {
-                            Text("已选依赖 · " + item.requires.joined(separator: "、"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let last {
-                            Text("最近调用 · \(BridgeDateTimeFormat.localShort(last.at)) · \(last.completed ? "已返回" : "未完成")")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer(minLength: 6)
-                    if changed { StatusBadge(text: pin != nil ? "待应用" : "待撤销", tone: .blue) }
-                    else if visible && !stale { StatusBadge(text: "线程可见", tone: .success) }
-                    else if item.verified && pin != nil && !stale && missing.isEmpty { StatusBadge(text: "已核对来源", tone: .neutral) }
-                    StatusBadge(text: item.method, tone: item.canSelect ? .neutral : .warning)
-                }
-                .padding(.vertical, 6)
-            }
-            if stale, item.canSelect, item.review != nil {
-                Button("单独确认") { store.chooseShared([item], enabled: true, reconfirm: true) }
-                    .accessibilityLabel("确认 \(item.key) 的只读权限，仅更新草稿")
-            }
         }
     }
 
@@ -247,7 +364,11 @@ struct SharingView: View {
             HStack {
                 Text("共享只读目录").fontWeight(.medium)
                 Spacer()
+                #if BRIDGE_PREVIEW
+                Button("添加示例目录") { store.setReadOnlyRoots(roots + ["/Example/Shared"]) }
+                #else
                 Button("添加目录…") { choosingFolders = true }
+                #endif
             }
             Text("所有私聊成员都能通过 Codex 读取所选目录及其子目录，包括隐藏文件和配置文件。请先移出私人资料、凭据和指向它们的硬链接。移除全部目录可关闭本机命令读取。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -261,14 +382,16 @@ struct SharingView: View {
                 }
             }
         }
+        #if !BRIDGE_PREVIEW
         .fileImporter(isPresented: $choosingFolders, allowedContentTypes: [.folder], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
                 store.setReadOnlyRoots(store.readOnlyRoots + urls.map { $0.resolvingSymlinksInPath().path })
             case .failure(let error):
-                failure = error.localizedDescription
+                store.errorMessage = error.localizedDescription
             }
         }
+        #endif
     }
 
     private var general: some View {
@@ -280,7 +403,6 @@ struct SharingView: View {
             option("publicSearch", "联网搜索", "Codex 可根据当前对话自行搜索。检索词会发到外部，可能包含内部信息。\n用 /attachments only 仅处理附件时，不提供搜索或内部查询。")
             Divider()
             folders
-            if let failure { Text(failure).font(.callout).foregroundStyle(.red) }
         }
     }
 
@@ -295,23 +417,123 @@ struct SharingView: View {
     }
 }
 
-struct SharedChoiceRow<Label: View>: View {
-    let title: String
-    @Binding var selected: Bool
-    var available = true
-    @ViewBuilder let label: Label
+private struct SharingCheckDetails: View {
+    let access: MemberAccess
+    @ObservedObject var store: BridgeStore
+    let locate: (SharingKind, String) -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
-            FullWidthActionRow(minHeight: 40) { selected.toggle() } label: {
-                label.padding(.horizontal, 5)
-            }
-            .focusable(false)
-            .allowsHitTesting(available)
-            .accessibilityHidden(true)
-            Toggle(title, isOn: $selected).labelsHidden().toggleStyle(.checkbox)
-                .disabled(!available)
-                .accessibilityLabel(Text(title))
+        let applied = store.snapshot?.config
+        let tools = access.failedKeys(.tools, applied: applied)
+        let skills = access.failedKeys(.skills, applied: applied)
+        let explicit = access.explicitSkills(in: store.inventory?.items ?? [], applied: applied)
+        let unknown = Set(access.unavailable).subtracting(tools).subtracting(skills)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("已应用配置 r\(store.revision) · \(BridgeDateTimeFormat.localShort(access.checkedAt))")
+                .font(.headline)
+            Text("普通私聊线程可见 \(access.tools.count) 个工具、\(access.skills.count) 个技能。核对不包含草稿，也不会发起业务调用。")
+                .foregroundStyle(AppPalette.slate)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    section("未通过核对的工具", .tools, tools.sorted())
+                    section("未通过核对的技能", .skills, skills.sorted())
+                    if !unknown.isEmpty {
+                        Text("未匹配到正式清单的标识").foregroundStyle(AppPalette.amber)
+                        Text(unknown.sorted().joined(separator: "\n")).textSelection(.enabled)
+                    }
+                    if access.unavailable.isEmpty {
+                        Label("本次核对没有未通过项", systemImage: "checkmark.circle").foregroundStyle(AppPalette.teal)
+                    }
+                    if !explicit.isEmpty {
+                        Text("仅限点名的技能不进入普通线程。").foregroundStyle(AppPalette.slate)
+                        section("仅限点名", .skills, explicit)
+                    }
+                    if !access.calls.isEmpty {
+                        Text("最近调用 · 每个工具只列最近一次，已返回仅表示调用结束。")
+                            .font(.callout).foregroundStyle(AppPalette.slate)
+                        ForEach(access.calls) { call in
+                            link(.tools, call.key, "\(BridgeDateTimeFormat.localShort(call.at)) · \(call.completed ? "已返回" : "未完成")")
+                        }
+                    }
+                }
+            }.frame(maxHeight: 250)
         }
+        .frame(width: 410, alignment: .leading).padding()
+    }
+
+    @ViewBuilder private func section(_ title: String, _ kind: SharingKind, _ keys: [String]) -> some View {
+        if !keys.isEmpty {
+            Text("\(title) · \(keys.count)").fontWeight(.semibold)
+            ForEach(keys, id: \.self) { key in link(kind, key, "定位") }
+        }
+    }
+
+    private func link(_ kind: SharingKind, _ key: String, _ action: String) -> some View {
+        Button { locate(kind, key) } label: {
+            HStack {
+                Text(key).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Text(action).font(.callout).foregroundStyle(AppPalette.blue).fixedSize()
+                Image(systemName: "chevron.right").font(.caption)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityHint("定位到\(kind.title)中的这项能力")
+    }
+}
+
+private struct SharingFilters: View {
+    let catalog: SharingCatalog
+    @Binding var query: SharingQuery
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Button { searching = true } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("搜索能力")
+                    TextField("搜索名称、来源、插件或状态", text: $query.search)
+                        .textFieldStyle(.plain).focused($searching)
+                        .accessibilityLabel("搜索名称、来源、插件或状态")
+                    if query.search.isEmpty {
+                        Text("⌘ F").font(.caption).accessibilityHidden(true)
+                    } else {
+                        Button { query.search = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.horizontal, 9).frame(minHeight: 32)
+                .background(AppPalette.rowSurface, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(searching ? AppPalette.blue : AppPalette.line) }
+                Picker("来源", selection: $query.source) {
+                    Text("全部来源 · \(catalog.sources.count)").tag("")
+                    if !query.source.isEmpty && !catalog.sources.contains(query.source) {
+                        Text(query.source).tag(query.source)
+                    }
+                    ForEach(catalog.sources, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.menu).frame(width: 190).accessibilityLabel("按来源筛选")
+                .help(query.source.isEmpty ? "按来源筛选" : query.source)
+            }
+            HStack(spacing: 4) {
+                ForEach(catalog.filters, id: \.self) { filter in
+                    let active = query.filter == filter
+                    Button { query.filter = filter } label: {
+                        Text("\(filter.rawValue) \(catalog.counts[filter, default: 0])")
+                            .monospacedDigit().fontWeight(active ? .semibold : .regular)
+                            .padding(.horizontal, 9).frame(minHeight: 26)
+                            .background(active ? AppPalette.blueSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .foregroundStyle(active ? AppPalette.blue : AppPalette.slate)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+                }
+                Spacer(minLength: 0)
+                Toggle("仅已选 \(catalog.selectedCount)", isOn: $query.selectedOnly)
+                    .toggleStyle(.checkbox).monospacedDigit()
+            }.font(.callout)
+        }.padding(.horizontal, 14).padding(.vertical, 11)
     }
 }

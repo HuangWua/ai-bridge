@@ -2,7 +2,8 @@ import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "pino";
 import { CodexAppServerClient, type CodexAppServerClientOptions } from "../adapters/codex/client.js";
-import { originDigest, registration, serverId, type MemberToolPolicy, type SharedTool } from "../adapters/codex/member-policy.js";
+import { fingerprintInstalledPlugin } from "../adapters/codex/installed-plugin.js";
+import { originDigest, registration, serverId, toolSettings, type MemberToolPolicy, type SharedTool } from "../adapters/codex/member-policy.js";
 import { sharedSkill, skillKey, SkillSourceError, type SharedSkill } from "../adapters/codex/member-skills.js";
 import { taskServer } from "../adapters/codex/task-mcp.js";
 import { toolContract } from "../adapters/codex/tool-contract.js";
@@ -10,7 +11,7 @@ import type { McpServerStatus } from "../generated/codex/v2/McpServerStatus.js";
 import type { SkillMetadata } from "../generated/codex/v2/SkillMetadata.js";
 import { canonicalDigest } from "./canonical.js";
 import { isCodexManagedMcp, isCodexManagedPlugin } from "./extension-scope.js";
-import { fingerprintLocalPlugin, type TrustedPluginFingerprint } from "./plugin-trust.js";
+import { PluginSourceError, type TrustedPluginFingerprint } from "./plugin-trust.js";
 import type { BridgeConfig } from "./schema.js";
 
 export interface SharingItem {
@@ -35,7 +36,7 @@ export interface CapabilityInventorySnapshot {
   warnings: string[];
 }
 
-function inspectTool(live: McpServerStatus, name: string, raw: Record<string, unknown>, selected: boolean, plugin?: TrustedPluginFingerprint) {
+function inspectTool(live: McpServerStatus, name: string, raw: Record<string, unknown>, plugin?: TrustedPluginFingerprint) {
   const server = live.name;
   const key = server + "/" + name;
   const tool = live.tools[name];
@@ -45,22 +46,32 @@ function inspectTool(live: McpServerStatus, name: string, raw: Record<string, un
     || !(live.runtimeStatus === null || live.runtimeStatus === "connected" || (pluginId && live.runtimeStatus === "notStarted")))
     throw new Error("来源未就绪或注册不唯一");
   if (live.resources.length || live.resourceTemplates.length) throw new Error("来源同时开放了未授权资源");
-  if (pluginId && (!plugin || !Object.hasOwn(plugin.mcpServers, server))) throw new Error("未能核对本地插件");
+  if (pluginId && !plugin) throw new Error("Codex 未确认插件已安装并启用");
+  if (plugin && !Object.hasOwn(plugin.serverDigests, server)) throw new Error("插件清单与 Codex 注册的服务不一致");
+  // config/read may omit restrictions in a plugin's own manifest. It can
+  // further restrict a native registration, never confer permission by itself.
+  if (plugin) {
+    const declared = toolSettings(plugin.mcpServers[server]!, name);
+    if (!declared.valid) throw new Error("插件已停用此工具");
+    if (declared.rule.approval_mode === "prompt") throw new Error("插件要求逐次询问");
+    if (declared.mode != null && declared.mode !== "prompt" && declared.mode !== "approve" && declared.mode !== "writes")
+      throw new Error("无法确认插件调用策略");
+  }
   const reg = registration(raw, server, pluginId, name);
   if (!reg.valid) throw new Error("本机已停用");
-  // Exceptional grants can only be renewed for an existing selection.
-  // Discovery alone never permits a new unmarked or interactive tool.
+  // A reviewable entry is not a grant. First use and changes both require
+  // explicit confirmation of this tool's exact pin in preview and apply.
   const hints = tool.annotations;
   if (hints != null && (typeof hints !== "object" || Array.isArray(hints))) throw new Error("工具声明格式无效");
   const flags = hints ?? {};
   const readOnly = flags.readOnlyHint === true && flags.destructiveHint === false;
-  const manual = selected && plugin && Object.keys(flags).every(name => name === "title");
-  const serviceRead = selected && readOnly && reg.inheritedPrompt;
+  const manual = !!plugin && Object.keys(flags).every(name => name === "title");
+  if (!readOnly && !manual) throw new Error("未核实为可共享的只读操作");
+  const serviceRead = reg.inheritedPrompt;
   if (reg.mode === "prompt" && !serviceRead) throw new Error("本机要求逐次询问");
   if (!serviceRead && reg.mode !== "approve" && reg.mode !== "writes") throw new Error("无法确认无人值守调用策略");
-  if (!readOnly && !manual) throw new Error("未核实为可共享的只读操作");
-  const review = manual ? "来源未声明只读。重新确认前请核实此工具及上游账号只允许读取。"
-    : serviceRead ? "继承本机默认询问。重新确认即允许机器人单独免询问调用此只读工具。" : undefined;
+  const review = manual || serviceRead ? (manual ? "插件未声明只读，请先核实实现和上游账号只允许读取。" : "")
+    + (serviceRead ? "确认后，机器人可免询问调用此工具。" : "") : undefined;
   const schema = tool.inputSchema;
   if (!schema || typeof schema !== "object" || Array.isArray(schema) || schema.type !== "object")
     throw new Error("未取得工具原始参数定义");
@@ -71,7 +82,8 @@ function inspectTool(live: McpServerStatus, name: string, raw: Record<string, un
 }
 
 export async function discoverCapabilities(config: BridgeConfig, client: Pick<CodexAppServerClient,
-  "readEffectiveConfig" | "listSkills" | "listInstalledPlugins" | "listMcpServerStatuses">, inspect = true) {
+  "readEffectiveConfig" | "listSkills" | "listInstalledPlugins" | "listMcpServerStatuses">
+  & Partial<Pick<CodexAppServerClient, "readInstalledPlugin">>, inspect = true) {
   const cwd = path.join(config.stateDir, "member-contexts");
   await mkdir(cwd, { recursive: true, mode: 0o700 });
   const sharing = config.members.sharing;
@@ -87,15 +99,25 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
       warnings.push("无法核对项目技能。"); return [];
     }) : []]);
   const selectedPlugins = new Map<string, TrustedPluginFingerprint>();
+  const pluginErrors = new Map<string, string>();
   const skillsByPath = new Map<string, SkillMetadata>();
   for (const skill of [...normal, ...fromRoot]) skillsByPath.set(skill.path, skill);
   const foundSkills = [...skillsByPath.values()];
-  for (const { summary } of plugins) {
-    if (isCodexManagedPlugin(summary.id) || plugins.filter(p => p.summary.id === summary.id).length !== 1) continue;
+  for (const entry of plugins) {
+    const { summary } = entry;
+    if (isCodexManagedPlugin(summary.id, entry.marketplaceName) || pluginErrors.has(summary.id)) continue;
     if (!inspect && !foundSkills.some(s => s.pluginId === summary.id && sharing.skills[skillKey(s)])
       && !live.some(s => s.pluginId === summary.id && Object.keys(s.tools).some(name => sharing.tools[s.name + "/" + name]))) continue;
-    try { selectedPlugins.set(summary.id, await fingerprintLocalPlugin(summary)); }
-    catch { warnings.push(summary.id + " 未能核对本地来源。"); }
+    try {
+      if (plugins.filter(p => p.summary.id === summary.id).length !== 1) throw new PluginSourceError("插件重复注册");
+      selectedPlugins.set(summary.id, await fingerprintInstalledPlugin(entry, client));
+    } catch (error) {
+      const reason = error instanceof PluginSourceError ? error.message : error instanceof SyntaxError ? "插件清单不是有效的 JSON"
+        : (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "找不到 Codex 对应的本机插件文件，请检查安装后刷新"
+        : "无法核对插件文件，请检查本机安装和读取权限";
+      pluginErrors.set(summary.id, reason);
+      warnings.push(summary.id + " · " + reason);
+    }
   }
   const items = new Map<string, SharingItem>();
   const tools = new Map<string, SharedTool>();
@@ -115,8 +137,9 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
       if (!inspect && !sharing.tools[key]) continue;
       const row = add("tools", key, s.pluginId);
       if (live.filter(e => e.name === s.name).length !== 1) { row.status = "重复注册"; continue; }
+      if (s.pluginId && pluginErrors.has(s.pluginId)) { row.status = pluginErrors.get(s.pluginId)!; continue; }
       try {
-        const { grant, pin, review } = inspectTool(s, name, raw, row.selected, selectedPlugins.get(s.pluginId ?? ""));
+        const { grant, pin, review } = inspectTool(s, name, raw, selectedPlugins.get(s.pluginId ?? ""));
         Object.assign(row, { pin, review, route: "native" });
         tools.set(key, grant);
       } catch (e) { row.status = (e as Error).message; }
@@ -127,6 +150,7 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
     const key = skillKey(skill);
     if (!inspect && !sharing.skills[key]) continue;
     const row = add("skills", key, skill.pluginId);
+    if (skill.pluginId && pluginErrors.has(skill.pluginId)) { row.status = pluginErrors.get(skill.pluginId)!; continue; }
     if (foundSkills.some(t => t !== skill && t.name === skill.name && t.enabled)) { row.status = "技能名称冲突"; continue; }
     try {
       const entry = await sharedSkill(skill, root, selectedPlugins.get(skill.pluginId ?? ""), sharing.readOnlyRoots);
@@ -138,7 +162,7 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
   for (const row of items.values()) if (row.pin) {
     if (row.selected && row.pin !== sharing[row.kind][row.key]) row.status = "来源或定义变化，需重新确认";
     else {
-      row.status = row.route === "explicit" ? "仅点名" : "原生";
+      row.status = row.review && !row.selected ? "需单独确认" : row.route === "explicit" ? "仅点名" : "原生";
       if (row.selected) {
         row.verified = true;
         if (row.kind === "tools") available.add(row.key);
@@ -165,17 +189,20 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
   return { snapshot, policy, selectedPlugins };
 }
 
-export function validateCapabilitySelections(config: BridgeConfig, snapshot: CapabilityInventorySnapshot, before?: BridgeConfig) {
+export function validateCapabilitySelections(config: BridgeConfig, snapshot: CapabilityInventorySnapshot, before?: BridgeConfig,
+  reviewedToolPins: readonly string[] = []) {
   const errors: string[] = [], warnings: string[] = [];
   if (snapshot.sourceDigest !== canonicalDigest(config) || snapshot.sourceRevision !== config.revision)
     errors.push("共享清单与当前配置草稿不一致");
   for (const kind of ["tools", "skills"] as const) for (const [key, pin] of Object.entries(config.members.sharing[kind])) {
     const row = snapshot.items.find(r => r.kind === kind && r.key === key);
-    if (row?.review && before && !Object.hasOwn(before.members.sharing[kind], key)) {
-      errors.push(key + " · 新增工具须由来源声明只读并允许无人值守使用");
+    if (row?.verified && row.pin === pin) {
+      if (row.review && before?.members.sharing[kind][key] !== pin) {
+        if (!reviewedToolPins.includes(pin)) errors.push(key + " · 请在共享范围中单独确认此工具");
+        else warnings.push(key + " · " + row.review);
+      }
       continue;
     }
-    if (row?.verified && row.pin === pin) continue;
     const unchanged = before?.members.enabled === config.members.enabled && before.members.sharing[kind][key] === pin
       && (kind === "tools" || before.members.sharing.skillRoot === config.members.sharing.skillRoot);
     (unchanged ? warnings : errors).push(key + " · " + (row?.status ?? "未发现"));

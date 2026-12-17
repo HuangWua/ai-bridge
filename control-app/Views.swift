@@ -35,6 +35,7 @@ struct ConsoleRootView: View {
     @State private var page: ConsolePage
     @State private var settings: SettingsPane = .service
     @State private var messageTab: MessageDesignTab = .content
+    @State private var sharing = SharingNavigation()
 
     init(store: @autoclosure @escaping () -> BridgeStore, initialPage: ConsolePage = .overview,
          initialMessageTab: MessageDesignTab? = nil) {
@@ -89,7 +90,7 @@ struct ConsoleRootView: View {
             }
             .padding(.horizontal, 12).padding(.top, 10)
             Spacer()
-            if store.hasChanges {
+            if store.hasChanges && page != .capabilities {
                 Button {
                     navigateSettings(.changes)
                 } label: {
@@ -166,7 +167,7 @@ struct ConsoleRootView: View {
                                         openModels: openModels, openAccess: { page = .capabilities },
                                         openService: { navigateSettings(.service) })
                     case .engines: EnginePreferencesView(store: store)
-                    case .capabilities: SharingView(store: store) { navigateSettings(.changes) }
+                    case .capabilities: SharingView(store: store, navigation: $sharing) { navigateSettings(.changes) }
                     case .contexts: SessionContextsView(store: store)
                     case .settings: systemSettings
                     }
@@ -206,6 +207,7 @@ struct ConsoleRootView: View {
             }
         }
         .frame(minWidth: 840, minHeight: 600)
+        .preferredColorScheme(.light)
         .disclosureGroupStyle(ConsoleDisclosureStyle())
         .task {
             if store.snapshot == nil { await store.refresh() }

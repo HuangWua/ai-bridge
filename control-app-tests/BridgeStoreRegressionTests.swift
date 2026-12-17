@@ -373,6 +373,8 @@ private func testSharingDraft() async throws {
     store.chooseShared([replacement, replacement], enabled: true, reconfirm: true)
     try require(SharingKind.tools.selections(store.draft) == [key: pin], "批量操作不能确认单独许可")
     store.chooseShared([replacement], enabled: true, reconfirm: true)
+    try require(SharingKind.tools.selections(store.draft) == [key: pin], "只剩一个可见项时也不能通过批量续期授权")
+    store.confirmReviewedTool(replacement)
     try require(SharingKind.tools.selections(store.draft) == [key: newPin] && store.snapshot?.config == base,
         "明确复核只更新草稿中的原选项，仍需预览并应用")
     store.setSkillRoot(nil)
@@ -380,9 +382,217 @@ private func testSharingDraft() async throws {
     let offline = store.sharedItems(.tools)
     try require(offline.count == 1 && !offline[0].canSelect, "失效工具仍保留在列表")
     store.chooseShared(offline, enabled: false)
+    store.confirmReviewedTool(replacement)
     store.chooseShared([first], enabled: true)
     store.chooseShared(store.sharedItems(.skills), enabled: false)
     try require(!store.hasChanges, "允许离线撤销，不允许用旧清单新增")
+}
+
+@MainActor
+private func testSharingCatalogAndBulkEdits() async throws {
+    let pin = String(repeating: "a", count: 64), previous = String(repeating: "b", count: 64)
+    var base = config(revision: 1)
+    var items: [SharingItem] = []
+    for (source, count, selected) in [("library", 54, 28), ("alpha", 23, 11), ("beta", 15, 6), ("gamma", 1, 0), ("skills", 22, 0)] {
+        let kind = source == "skills" ? SharingKind.skills : .tools
+        for index in 0..<count {
+            let name = source == "library" && index < 11 ? "file_\(index)" : "read_\(index)"
+            let key = source + "/" + name
+            let chosen = index < selected && (source != "library" || index < 5)
+                || source == "library" && (11..<34).contains(index)
+            let review = source == "library" && [1, 5, 6, 7].contains(index)
+            let blocked = source == "beta" || source == "alpha" && index == 22
+            if chosen { base.setValue(.string(index == 1 ? previous : pin), at: kind.path + [key]) }
+            items.append(SharingItem(kind: kind, key: key, name: name, source: source, pluginId: source + "@test",
+                route: blocked ? "unavailable" : "native", pin: blocked ? nil : pin,
+                requires: kind == .skills ? ["gamma"] : [], status: blocked ? "来源离线" : "原生",
+                selected: chosen, verified: chosen && !blocked, review: review ? "须核实只读" : nil))
+        }
+    }
+    let inventory = CapabilityInventory(capturedAt: "2026-12-17", sourceRevision: 1, sourceDigest: pin, items: items, warnings: [])
+    let client = ScriptedClient(responses: ["snapshot": [try json(snapshot(base, digest: pin, revision: 1))],
+        "history": [.array([])], "inventory": [try json(inventory), try json(inventory)]])
+    let store = BridgeStore(client: client)
+    await store.refresh()
+    await store.refreshInventory()
+    func catalog(_ query: SharingQuery = SharingQuery(), _ kind: SharingKind = .tools) -> SharingCatalog {
+        SharingCatalog(kind: kind, items: store.sharedItems(kind), draft: store.draft, applied: store.snapshot?.config,
+                       missing: inventory.missingDependencies(in: store.draft), access: nil, query: query)
+    }
+    let search = SharingQuery(search: " FiLe_ ")
+    func plan(_ action: SharingBatch.Action) -> SharingBatch {
+        SharingBatch(action, group: catalog(search).groups[0], generation: store.sharingGeneration)
+    }
+    let original = SharingKind.tools.selections(base)
+    let all = catalog()
+    try require(all.counts[.all] == 93 && all.selectedCount == 45 && all.sources.count == 4, "统计完整工具清单")
+    try require(all.groups.filter { $0.commonFailure != nil }.map(\.id) == ["beta"], "只合并整组同原因的失败")
+    try require(catalog(SharingQuery(filter: .dependency), .skills).counts[.dependency] == 22, "按草稿计算技能依赖")
+    let result = catalog(search)
+    try require(result.counts[.all] == 11 && result.counts[.manual] == 4 && result.selectedCount == 5
+        && result.groups.first?.total == 54 && result.groups.first?.selectedCount == 28, "筛选不改变组总数")
+    let matched = catalog(SharingQuery(source: "library", filter: .abnormal, selectedOnly: true))
+    try require(matched.groups[0].rows.count == 1 && matched.groups[0].targets(.renew).isEmpty,
+                "来源、已选和异常取交集，需单独确认的变更不能批量更新")
+    let add = plan(.add)
+    try require(add.targets.map(\.item.name) == ["file_8", "file_9", "file_10"] && add.skippedSummary == "5 项已选 · 3 项需单独确认",
+                "添加仅含本来源匹配的全部普通未选项")
+    let alpha = catalog(SharingQuery(source: "alpha")).groups[0]
+    let available = SharingBatch(.add, group: alpha, generation: store.sharingGeneration)
+    try require(available.targets.count == 11 && available.skippedSummary == "11 项已选 · 1 项不可用",
+                "批量确认解释已选和不可用的跳过数量")
+    try require(catalog(SharingQuery(search: "范围已变更", source: "alpha")).counts[.all] == 1,
+                "能够按界面实际显示的异常状态搜索")
+    let renew = SharingBatch(.renew, group: alpha, generation: store.sharingGeneration)
+    try require(renew.targets.map(\.item.key) == ["alpha/read_1"] && store.applySharingBatch(renew)
+        && catalog().selectedCount == 45 && store.sharingChanges.updated == 1 && store.lastSharingAddition.isEmpty,
+        "重新确认只更新本来源已选的普通项，不变更数量或开放撤销")
+    store.resetDraft()
+    let currentAdd = plan(.add)
+    try require(store.applySharingBatch(currentAdd) && catalog().selectedCount == 48 && store.sharingChanges.added == 3,
+                "批量添加保留原选择")
+    let remove = plan(.remove)
+    try require(remove.targets.count == 8 && remove.targets.filter { $0.applied != nil }.count == 5, "明确区分批量移除与撤销新增")
+    store.undoSharingAddition()
+    try require(store.draft == base && !store.applySharingBatch(remove) && !store.applySharingBatch(currentAdd), "撤销仅恢复本次新增，过期确认失效")
+    try require(store.applySharingBatch(plan(.add)) && store.applySharingBatch(plan(.remove)), "明确确认后可以移除匹配的全部已选项")
+    store.undoSharingAddition()
+    try require(SharingKind.tools.selections(store.draft) == original.filter { !$0.key.contains("file_") }
+        && catalog().selectedCount == 40 && catalog().counts[.changed] == 5 && store.sharingChanges.removed == 5,
+        "跨来源隔离，移除不能通过撤销恢复授权")
+    store.resetDraft()
+    try require(store.applySharingBatch(plan(.add)), "允许重新添加可批量选择的项")
+    let beforeRefresh = plan(.remove)
+    await store.refreshInventory()
+    store.undoSharingAddition()
+    try require(!store.applySharingBatch(beforeRefresh) && catalog().selectedCount == 48, "刷新同一清单也须丢弃旧确认与撤销")
+    store.resetDraft()
+    try require(store.applySharingBatch(plan(.add)), "新批次可用")
+    store.setBool(["members", "sharing", "publicSearch"], value: true)
+    store.undoSharingAddition()
+    store.setString(["members", "model"], value: "sample")
+    try require(catalog().selectedCount == 48 && store.lastSharingAddition.isEmpty, "后续编辑使撤销失效")
+    try require(store.sharingChanges == (5, 3, 0, 1, 1), "按正式配置区分新增、更新和其他设置")
+    store.resetDraft()
+    store.setSkillRoot("/tmp/sample")
+    let offline = catalog(SharingQuery(source: "alpha")).groups[0]
+    try require(offline.targets(.add).isEmpty && store.applySharingBatch(SharingBatch(.remove, group: offline,
+        generation: store.sharingGeneration)), "无清单时只允许移除已有选择")
+    try require(catalog(SharingQuery(filter: .changed)).groups.first?.rows.count == 11 && store.snapshot?.config == base,
+                "离线移除仍能核对，正式配置不变")
+    print("AI Bridge · 93 tools / 22 skills · filtered batch, undo and stale confirmation verified")
+}
+
+@MainActor
+private func testSharingRecoveryAndVerification() async throws {
+    let pin = String(repeating: "a", count: 64), later = String(repeating: "b", count: 64)
+    var base = config(revision: 1)
+    base.setValue(.string(pin), at: SharingKind.tools.path + ["library/read"])
+    base.setValue(.string(pin), at: SharingKind.skills.path + ["library/read"])
+    base.setValue(.string(pin), at: SharingKind.skills.path + ["user/manual"])
+    let items = [
+        SharingItem(kind: .tools, key: "library/read", name: "read", source: "library", pluginId: nil,
+                    route: "native", pin: pin, requires: [], status: "原生", selected: true, verified: true),
+        SharingItem(kind: .skills, key: "library/read", name: "read", source: "library", pluginId: nil,
+                    route: "native", pin: pin, requires: ["missing"], status: "缺少可用依赖", selected: true, verified: false),
+        SharingItem(kind: .skills, key: "user/manual", name: "manual", source: "user", pluginId: nil,
+                    route: "explicit", pin: pin, requires: [], status: "仅点名", selected: true, verified: true)
+    ]
+    let inventory = CapabilityInventory(capturedAt: "2026-12-17", sourceRevision: 1, sourceDigest: pin, items: items, warnings: [])
+    let checked: JSONValue = .object(["checkedAt": .string("2026-12-17"), "tools": .array([.string("library/read")]),
+        "skills": .array([]), "unavailable": .array([.string("library/read")]),
+        "calls": .array([.object(["key": .string("library/read"), "at": .string("2026-12-16"), "completed": .bool(false)])])])
+    let client = ScriptedClient(responses: [
+        "snapshot": [try json(snapshot(base, digest: pin, revision: 1)),
+                     try json(snapshot(config(revision: 2), digest: later, revision: 2))],
+        "history": [.array([]), .array([])], "inventory": [.null, try json(inventory)], "memberAccess": [checked, checked],
+    ])
+    let store = BridgeStore(client: client)
+    await store.refresh()
+    store.setBool(["members", "sharing", "publicSearch"], value: true)
+    let before = store.draft
+    await client.failNext("inventory", message: "未连接到本机来源")
+    await store.refreshInventory()
+    try require(store.inventoryRefreshWarning?.contains("未连接") == true && !store.inventoryIsCurrent && store.draft == before,
+                "失败可重试，保留已有草稿")
+    let offline = SharingCatalog(kind: .skills, items: store.sharedItems(.skills), draft: store.draft, applied: base,
+                                 missing: [:], access: nil, query: SharingQuery())
+    try require(offline.unavailableReasons.count == 2 && offline.groups.allSatisfy { $0.targets(.add).isEmpty },
+                "全部离线时按来源汇总原因，不授权")
+    await store.refreshInventory()
+    try require(store.inventoryRefreshWarning == nil && store.inventoryIsCurrent && store.draft == before, "重试后清除提示")
+    store.chooseShared([items[0]], enabled: false)
+    store.chooseShared([items[2]], enabled: false)
+    let access = try await store.readConsole("memberAccess", as: MemberAccess.self)
+    let request = await client.requests(for: "memberAccess").first
+    try require(request?.value(at: ["revision"])?.intValue == 1 && request?.value(at: ["draft"]) == nil,
+                "正式核对只发已应用修订")
+    try require(access.explicitSkills(in: items, applied: base) == ["user/manual"]
+        && access.failedKeys(.skills, applied: base) == ["library/read"]
+        && access.failedKeys(.tools, applied: base).isEmpty, "点名技能不误报，同键工具与技能分开定位")
+    let tools = SharingCatalog(kind: .tools, items: store.sharedItems(.tools), draft: store.draft, applied: base,
+                               missing: [:], access: access, query: SharingQuery())
+    let row = tools.groups.first?.rows.first
+    try require(row?.visible == true && row?.change == "待移除" && row?.lastCall?.completed == false && !store.canApply,
+                "线程可见、最近调用和草稿各自独立")
+    await client.hold("memberAccess")
+    let outstanding = Task { try await store.readConsole("memberAccess", as: MemberAccess.self) }
+    try await client.allowSubsequentCalls(afterHolding: "memberAccess")
+    let draft = store.draft
+    await store.refresh()
+    await client.release("memberAccess")
+    do {
+        _ = try await outstanding.value
+        throw RegressionFailure.assertion("旧修订核对结果不应覆盖新配置")
+    } catch ControlClientError.operationFailed { }
+    try require(store.draftConflict && store.draft == draft && !store.inventoryIsCurrent && !store.canApply,
+                "有冲突时保留草稿、停用旧清单并阻止应用")
+    store.resetDraft()
+    try require(!store.draftConflict && !store.hasChanges && store.revision == 2, "显式放弃后使用新修订")
+    print("AI Bridge · Sharing retry, official checks, explicit-only skills and conflict recovery verified")
+}
+
+@MainActor
+private func testFirstToolReview() async throws {
+    let base = config(revision: 1)
+    let digest = String(repeating: "a", count: 64), pin = String(repeating: "b", count: 64)
+    let row = SharingItem(kind: .tools, key: "book/lookup", name: "lookup", source: "book",
+        pluginId: "book@personal", route: "native", pin: pin, requires: [], status: "需单独确认",
+        selected: false, verified: false, review: "请先核实只读权限")
+    let inventory = CapabilityInventory(capturedAt: "2026-12-17", sourceRevision: 1, sourceDigest: digest,
+        items: [row], warnings: [])
+    let client = ScriptedClient(responses: ["snapshot": [try json(snapshot(base, digest: digest, revision: 1))],
+        "history": [.array([])], "inventory": [try json(inventory)]])
+    let store = BridgeStore(client: client)
+    await store.refresh()
+    await store.refreshInventory()
+    store.chooseShared([row], enabled: true)
+    store.chooseShared([row], enabled: true, reconfirm: true)
+    try require(!store.hasChanges && !row.canSelectInBulk, "首次授权不能通过普通选择或续期完成")
+    store.confirmReviewedTool(row)
+    guard var candidate = store.draft else { throw RegressionFailure.assertion("缺少只读授权草稿") }
+    try require(SharingKind.tools.selections(candidate) == [row.key: pin] && store.snapshot?.config == base,
+                "逐项确认只写入草稿")
+    candidate.setValue(.number(2), at: ["revision"])
+    let change = ConfigChange(path: "/members/sharing/tools/book~1lookup", before: .null, after: .string(pin), risk: "high")
+    let preview = ConfigPreview(currentRevision: 1, nextRevision: 2, currentDigest: digest, candidateDigest: pin,
+        candidate: candidate, changes: [change], changeDigest: pin, configurationWarnings: [], inventoryWarnings: ["已核实只读"])
+    await client.enqueueForTest(command: "preview", value: try json(preview))
+    await store.previewChanges()
+    await client.failNext("apply")
+    await store.applyChanges()
+    for command in ["preview", "apply"] {
+        let request = await client.requests(for: command).first
+        try require(request?.value(at: ["reviewedToolPins"]) == .array([.string(pin)])
+                    && request?.value(at: ["draft", "reviewedToolPins"]) == nil, "单独确认随预览、应用传递，不进入正式配置")
+    }
+    store.chooseShared([row], enabled: false)
+    try require(!store.hasChanges, "撤销后回到空授权")
+    store.setBool(["members", "sharing", "publicSearch"], value: true)
+    await client.failNext("preview")
+    await store.previewChanges()
+    let last = await client.requests(for: "preview").last
+    try require(last?.value(at: ["reviewedToolPins"]) == .array([]), "撤销后清除逐项确认")
 }
 
 @MainActor
@@ -1435,6 +1645,13 @@ private func testPrivateSummaryPageIsScopedToCurrentRevision() async throws {
                 "私聊列表应保留匿名归属和未决状态")
     try require(result.tasks.averageSeconds == nil && result.attachments.bytes == nil && result.artifacts.bytes == 0,
                 "未知用量或耗时不能显示为零")
+    func receipt(_ status: String, _ delivery: String) -> String {
+        PrivateChatSummary.Reply(id: "T", status: status, revision: 0, receivedMs: nil, expiresMs: nil,
+                                 cliVersion: nil, textReceipt: "ACKED", delivery: delivery, files: []).receiptSummary
+    }
+    try require(receipt("FAILED", "DELIVERED") == "失败提示 企微已确认发送", "失败提示的回执不能显示为答复已交付")
+    try require(receipt("SUCCEEDED", "FAILED") == "正文 企微已确认发送 · 文件未全部送达", "文件失败不覆盖正文回执")
+    try require(receipt("SUCCEEDED", "UNCERTAIN").contains("整体交付 待核对"), "未确认的交付不能推断成失败")
     let names = try await store.readConsole("privateChatOwners", as: [String: String].self)
     let nameRequests = await client.requests(for: "privateChatOwners")
     try require(nameRequests == [.request("privateChatOwners", fields: ["revision": .number(7)])],
@@ -1676,6 +1893,9 @@ private struct BridgeStoreRegressionTests {
             try testUsageReadModelsDistinguishMissingAndMeasuredData()
             try await testRefreshPreservesDraftAndSurfacesConflict()
             try await testSharingDraft()
+            try await testSharingCatalogAndBulkEdits()
+            try await testSharingRecoveryAndVerification()
+            try await testFirstToolReview()
             try await testConsoleSettings()
             try testConfigChangePresentationUsesProductLanguageAndSafeFallback()
             try await testMessageDesignerScopedDraftAccountingAndUndo()

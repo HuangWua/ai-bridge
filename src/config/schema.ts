@@ -14,6 +14,8 @@ const hostnameSchema = z.string()
   .pipe(z.string().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u, "Must be a DNS hostname suffix"));
 
 export const WECOM_STREAM_HARD_LIMIT_BYTES = 20_480;
+// Raw images are base64-encoded together in a single turn/start request.
+export const MAX_INLINE_IMAGE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_STREAM_WINDOW_MS = 300_000;
 export const fileAckTimeoutSchema = z.number().int().min(5_000).max(120_000).multipleOf(1_000).default(30_000);
 

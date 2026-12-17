@@ -130,7 +130,9 @@ export type AgentEventPayload =
   | { type: "skillsChanged" | "hookStarted" | "hookCompleted"; conversationId: string | null; turnId: string | null }
   | { type: "error"; conversationId: string | null; turnId: string | null; message: string; willRetry: boolean }
   | { type: "protocolInvalid"; conversationId: string | null; turnId: string | null }
-  | { type: "turnCompleted"; conversationId: string | null; turnId: string; status: AgentTurnStatus; error: string | null };
+  | { type: "turnCompleted"; conversationId: string | null; turnId: string; status: AgentTurnStatus; error: string | null;
+      /** Validated messages supplied with the terminal event, never streamed fragments. */
+      messages?: AgentItem[] };
 
 /** Local ordering within one adapter subscription; never a persisted provider sequence. */
 export type AgentEvent = AgentEventPayload & { sequence: number };
@@ -220,7 +222,7 @@ export interface AgentAdapter {
   /** Same conversation and active turn only. Never replay an unconfirmed steer. */
   steerTurn?(conversationId: string, turnId: string, messageId: string, text: string): Promise<"applied" | "unavailable" | "uncertain">;
   interruptTurn(conversationId: string, turnId: string): Promise<void>;
-  inspectTurn(conversationId: string, turnId: string, view?: AgentItemsView): Promise<AgentTurn | null>;
+  inspectTurn(conversationId: string, turnId: string, view?: AgentItemsView | "status" | "answer"): Promise<AgentTurn | null>;
   inspectPersistedTurn(conversationId: string, turnId: string, view?: AgentItemsView): Promise<AgentTurn | null>;
   reloadToolProvider(conversationId: string, provider: string, pluginId: string | null): Promise<AgentReloadResult>;
   listSkills(cwd: string): Promise<AgentSkill[]>;

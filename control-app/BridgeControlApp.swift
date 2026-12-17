@@ -5,9 +5,9 @@ struct BridgeControlApp: App {
     var body: some Scene {
         WindowGroup("AI Bridge") {
             #if BRIDGE_PREVIEW
-            DemoConsole().preferredColorScheme(.light)
+            DemoConsole()
             #else
-            ConsoleRootView(store: BridgeStore()).preferredColorScheme(.light)
+            ConsoleRootView(store: BridgeStore())
             #endif
         }
         .defaultSize(width: 1180, height: 780)

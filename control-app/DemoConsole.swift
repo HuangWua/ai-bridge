@@ -62,7 +62,7 @@ struct PreviewClient: ControlRequesting {
         let skills: [String: JSONValue] = selected ? ["user/report": .string(digest)] : [:]
         result.setValue(.object([
             "enabled": .bool(true), "model": .string("gpt-preview"), "reasoningEffort": .string("medium"),
-            "sharing": .object(["tools": .object(tools), "skills": .object(skills), "skillRoot": .null,
+            "sharing": .object(["tools": .object(tools), "skills": .object(skills), "skillRoot": .null, "readOnlyRoots": .array([]),
                                  "readAttachments": .bool(true), "createFiles": .bool(true), "publicSearch": .bool(false)])
         ]), at: ["members"])
         return result
@@ -95,8 +95,12 @@ struct PreviewClient: ControlRequesting {
                                    route: route, pin: route == "unavailable" ? nil : digest, requires: requires, status: status,
                                    selected: chosen, verified: kind.selections(draft)[key] == digest && route != "unavailable")
             }
+            let review = SharingItem(kind: .tools, key: "handbook/lookup", name: "lookup", source: "handbook",
+                pluginId: "handbook@personal", route: "native", pin: String(repeating: "b", count: 64), requires: [],
+                status: "需单独确认", selected: false, verified: false, review: "插件未声明只读，请先核实实现和上游账号只允许读取。")
             let rows: [SharingItem] = scenario == .empty ? [] : [
                 row(.tools, "handbook/search", scenario == .offline ? "unavailable" : "native", scenario == .offline ? "来源离线" : "原生"),
+                review,
                 row(.tools, "handbook/read", "native", "原生"),
                 row(.tools, "marmot-ops/marmot_module_list", "native", "原生"),
                 row(.tools, "choerodon/get_status_scheme", "unavailable", "本机要求逐次询问"),

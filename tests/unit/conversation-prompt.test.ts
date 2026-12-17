@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CodexAppServerClient, privateInstructions } from "../../src/adapters/codex/client.js";
+import { CodexAgentAdapter } from "../../src/adapters/codex/agent-adapter.js";
 import type { TurnStartParams } from "../../src/generated/codex/v2/TurnStartParams.js";
 import { directSecret } from "../../src/tasks/conversation-routing.js";
 import { AnswerStream } from "../../src/tasks/answer-stream.js";
@@ -13,7 +14,6 @@ function provider(readOnlyRoots: string[] = []) {
   });
   const rpc = client as unknown as {
     request(method: string, params: TurnStartParams): Promise<unknown>;
-    readTurn(thread: string, turn: string): Promise<unknown>;
     handleLine(text: string): void;
     loadedThreadIds: Map<string, string>;
   };
@@ -61,15 +61,88 @@ test("私聊说明面向业务同事，交给 Codex 先自行查证和提出必�
   for (const q of ["验证码是 123456", "Token: example", "密码是 中文样例"]) assert.equal(directSecret.test(q), true);
 });
 
+test("定向补查只读最新轮状态和本轮末尾，空终稿前的追问不丢失", async () => {
+  const { rpc, client } = provider();
+  const calls: string[] = [];
+  let foreign = false;
+  rpc.request = async (method, params) => {
+    calls.push(method);
+    if (method === "thread/turns/list") {
+      assert.deepEqual(params, { threadId: "thread", itemsView: "notLoaded", sortDirection: "desc", limit: 1 });
+      return { data: [{ id: "turn", status: "completed", items: [], error: null }] };
+    }
+    assert.equal(method, "thread/items/list");
+    const cursor = "cursor" in params && params.cursor;
+    assert.deepEqual(params, { threadId: "thread", turnId: "turn", limit: 1, sortDirection: "desc",
+      ...(cursor ? { cursor: "q" } : {}) });
+    const item = { type: "agentMessage", id: cursor ? "ask" : "tail", text: "", phase: "final_answer",
+      ...(cursor ? { delivery: "async", questions: [{ title: "哪天？", options: null }] } : {}) };
+    return { data: [{ turnId: foreign ? "other" : "turn", item }], nextCursor: cursor ? "image" : "q" };
+  };
+  const adapter = new CodexAgentAdapter(client);
+  const answer = await adapter.inspectTurn("thread", "turn", "answer");
+  assert.equal(answer?.items.at(-1)?.type, "userQuestion");
+  assert.deepEqual(calls, ["thread/turns/list", "thread/items/list", "thread/items/list"]);
+  foreign = true;
+  await assert.rejects(adapter.inspectTurn("thread", "turn", "answer"), /轮次/);
+  assert.equal(await adapter.inspectTurn("thread", "other", "answer"), null);
+});
+
+test("图片编码开销仅增加 turn/start 的发送预算，保留总量和其他帧限制", async () => {
+  const config = testConfig("/fixture", "/fixture");
+  config.limits.maxAttachmentBytes = config.limits.maxTotalAttachmentBytes = 4 * 1024 ** 2;
+  const client = new CodexAppServerClient(config, captureLogger().logger, {
+    memberTools: { cwd: "/fixture", servers: [], skillPaths: [], tools: [], skills: [], plugins: [] },
+  });
+  const transport = client as unknown as {
+    process: unknown; loadedThreadIds: Map<string, string>; handleLine(text: string): void;
+  };
+  transport.loadedThreadIds.set("thread", "/fixture");
+  let sent = 0;
+  let oversized = false;
+  transport.process = { stdin: { write(line: string) {
+    const request = JSON.parse(line);
+    sent++;
+    transport.handleLine(JSON.stringify({ id: request.id, result: { turn: { id: "turn" }, extra: oversized ? "x".repeat(4 * 1024 ** 2) : "" } }));
+    return true;
+  } } };
+  const image = (mib: number) => ({ type: "image" as const, url: "data:image/png;base64," +
+    Buffer.alloc(mib * 1024 ** 2).toString("base64"), detail: "original" as const });
+  const options = { threadId: "thread", cwd: "/fixture", mode: "analyze" as const, networkAccess: false,
+    allowedSkills: [], selectedSkills: [], allowedMcpServers: {}, allowedPlugins: {}, model: null,
+    reasoningEffort: null, writableRoots: [] };
+  assert.equal((await client.startTurn({ ...options, inputs: [image(3)] })).turnId, "turn");
+  await assert.rejects(client.startTurn({ ...options, inputs: [image(3), image(2)] }), /图片/);
+  await assert.rejects(client.startTurn({ ...options, inputs: [{ type: "text", text: "a".repeat(4 * 1024 ** 2), text_elements: [] }] }), /4 MiB/);
+  assert.equal(sent, 1);
+  oversized = true;
+  await assert.rejects(client.startTurn({ ...options, inputs: [image(1)] }), { kind: "ack-uncertain" });
+  assert.equal(sent, 2, "an oversized acknowledgement must never cause a second submission");
+});
+
+test("超限响应立即结束对应请求，通知和无关请求不受影响", async () => {
+  const { logger, records } = captureLogger();
+  const client = new CodexAppServerClient(testConfig("/fixture", "/fixture"), logger);
+  const rpc = client as unknown as { process: unknown; handleLine(line: string): void };
+  rpc.process = { stdin: { write: () => true } };
+  const big = "a".repeat(4 * 1024 ** 2);
+  const one = client.readThreadStatus("one");
+  const two = client.readThreadStatus("two");
+  for (const method of ["item/started", "item/completed"])
+    rpc.handleLine(JSON.stringify({ method, params: { item: { type: "userMessage", id: 2, big } } }));
+  rpc.handleLine(JSON.stringify({ method: "item/completed", params: { id: 2, big } }));
+  rpc.handleLine(JSON.stringify({ id: 1, result: { big } }));
+  rpc.handleLine(JSON.stringify({ id: 2, result: { thread: { status: { type: "idle" } } } }));
+  await assert.rejects(one, /4 MiB/);
+  assert.equal(await two, "idle");
+  assert.equal(records.filter(r => r.event === "codex.protocol.input_echo_skipped" && r.level === 20).length, 2);
+  assert.equal(records.filter(r => r.event === "codex.protocol.frame_rejected").length, 2);
+  assert.doesNotMatch(JSON.stringify(records), /a{100}/u);
+});
+
 test("turn/steer 只认同一线程、同一轮、同一输入。启动回执不明先核对，绝不重投", async () => {
   const { rpc, client } = provider();
   let sends = 0;
-  rpc.request = async (method, params) => {
-    assert.equal(method, "turn/steer");
-    assert.equal(params.threadId, "thread");
-    sends++;
-    throw new Error("模拟回执丢失");
-  };
   const steer = () => client.steerTurn("thread", "turn", "client-id", "按日期排序");
   for (const [turn, clientId, body, expected] of [
     ["other", "client-id", "按日期排序", "uncertain"],
@@ -77,9 +150,15 @@ test("turn/steer 只认同一线程、同一轮、同一输入。启动回执不
     ["turn", "client-id", "旧内容", "uncertain"],
     ["turn", "client-id", "按日期排序", "applied"],
   ] as const) {
-    rpc.readTurn = async (thread, id) => {
-      assert.deepEqual([thread, id], ["thread", "turn"]);
-      return { id: turn, items: [{ type: "userMessage", clientId, content: [{ type: "text", text: body }] }] };
+    rpc.request = async (method, params) => {
+      if (method === "turn/steer") {
+        assert.equal(params.threadId, "thread");
+        sends++;
+        throw new Error("模拟回执丢失");
+      }
+      assert.equal(method, "thread/items/list");
+      assert.deepEqual(params, { threadId: "thread", turnId: "turn", sortDirection: "desc", limit: 1 });
+      return { data: [{ turnId: turn, item: { type: "userMessage", clientId, content: [{ type: "text", text: body }] } }], nextCursor: null };
     };
     assert.equal(await steer(), expected);
   }

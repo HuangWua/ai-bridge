@@ -1695,6 +1695,21 @@ test("取消不再恢复，追问过期后需明确续答且重新核对", async
   }
 });
 
+test("图片原始字节合计超限时先提示分批，不加载大图或启动模型", async t => {
+  const e = await fixture(t);
+  e.config.limits.maxAttachmentBytes = 20 * 1024 ** 2;
+  e.config.limits.maxTotalAttachmentBytes = 60 * 1024 ** 2;
+  const attachments = e.db.taskAttachments.bind(e.db);
+  t.mock.method(e.db, "taskAttachments", (id: string) => attachments(id).flatMap(file =>
+    [0, 1, 2].map(() => ({ ...file, sizeBytes: 17 * 1024 ** 2 }))));
+  await e.channel.publish(withMedia(e.channel, e.message("a", "看图片"), "sample.png", samplePng()));
+  await waitFor(() => e.db.latestTask("a")?.deliveryStatus === "DELIVERED");
+  const task = e.db.latestTask("a")!;
+  assert.equal(task.status, "FAILED");
+  assert.match(task.phase, /图片合计超过 50 MiB，请分批发送/);
+  assert.ok(e.agents.every(a => !a.didStart));
+});
+
 test("停止后不把未提交的旧输入带到下一批，损坏表格给出明确提示且不启动模型", async t => {
   const e = await fixture(t);
   e.config.inputBatch.enabled = true;
@@ -2935,6 +2950,47 @@ test("正文格式保留，附件按原名、原字节投递，不展开同批�
   assert.equal(e.agents.length, 1);
 });
 
+for (const failed of ["writeReviewed", "writeResult"] as const) {
+  test("本地保存失败保留本轮正文，交付只含已核验文件 " + failed, async t => {
+    const { e, submit } = await chat(t);
+    const body = "最终核对结论。" + (failed === "writeResult" ? "\n\n" + "数据明细".repeat(2200) : "");
+    const write = t.mock.method(ArtifactService.prototype, failed, async () => { throw new Error("PRIVATE path"); });
+    e.scripts.push([answer(body, "SELECT 1;")]);
+    const task = await submit("a", "生成说明和文件");
+    await waitFor(() => e.db.getTask(task.id)?.deliveryStatus !== "NOT_STARTED");
+    assert.equal(write.mock.callCount(), 1);
+    const saved = e.db.getTask(task.id)!;
+    assert.equal(saved.status, "SUCCEEDED");
+    assert.ok(saved.resultText?.includes(body));
+    assert.equal(saved.deliveryStatus, "FAILED");
+    const replies = e.channel.channels[0]!.updates.filter(u => u.finish);
+    assert.equal(replies.length, 1);
+    assert.match(replies[0]!.content, /最终核对结论/);
+    assert.match(replies[0]!.content, /未能保存|保存失败/);
+    assert.doesNotMatch(replies[0]!.content, /完整正文见|PRIVATE|没能拿到|本次不生成文件/);
+    if (failed === "writeResult") assert.match(replies[0]!.content, /文件单独发送/);
+    assert.ok(Buffer.byteLength(replies[0]!.content) <= 20_480);
+    assert.deepEqual(e.channel.deliveries.filter(d => d.kind === "reply-file").map(d => d.file.safeFilename),
+      failed === "writeResult" ? ["建议.sql"] : []);
+    assert.equal(e.db.hasAckedSend(task.id + ":final"), true);
+    await e.restart();
+    assert.equal(e.db.getTask(task.id)?.deliveryStatus, "FAILED");
+    await e.send("a", "/status");
+    const status = e.channel.deliveries.at(-1);
+    assert.ok(status?.kind === "reply-text");
+    assert.match(status.markdown, /正文已发送，文件未全部送达/);
+    assert.doesNotMatch(status.markdown, /补发 文件名|未发出/);
+    await e.send("a", "查看结果");
+    const collected = e.channel.deliveries.at(-1);
+    assert.ok(collected?.kind === "reply-text");
+    assert.match(collected.markdown, /最终核对结论/);
+    assert.doesNotMatch(collected.markdown, /完整正文见|本次不生成文件|文件单独发送/);
+    assert.equal(e.db.getTask(task.id)?.deliveryStatus, "FAILED");
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(e.agents.length, 1);
+  });
+}
+
 test("正文按 UTF-8 字节控制，超长时完整交付 result.md，按需只重发原件", async t => {
   const { e, submit } = await chat(t);
   const markdown = "## 核对结论\n\n金额正确。\n\n" + "明细文字🙂".repeat(2000) + "\n\n```sql\nSELECT 1;\n```";
@@ -2998,6 +3054,11 @@ for (const fail of ["once", "always", "rejected", "unknown"] as const) {
       if (fail !== "once") {
         const notice = e.channel.deliveries.at(-1);
         assert.ok(notice?.kind === "reply-text" && notice.markdown.includes("说明.docx") && notice.markdown.includes("企微已确认"));
+        await e.send("a", "/status");
+        const status = e.channel.deliveries.at(-1);
+        assert.ok(status?.kind === "reply-text");
+        assert.match(status.markdown, /正文已发送，文件未全部送达/);
+        assert.match(status.markdown, /补发 文件名/);
         await e.send("a", "补发 Excel");
       }
     }

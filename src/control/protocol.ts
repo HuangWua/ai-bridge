@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const revisionSchema = z.number().int().min(1);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u, "必须是 64 位小写 SHA-256");
+const reviewedToolPins = z.array(digestSchema).max(500).optional();
 const operationIdSchema = z.string().uuid().optional();
 const taskIdSchema = z.string().min(1).max(160).regex(/^[A-Za-z0-9._-]+$/u).nullable().default(null);
 const diagnosticWindowSchema = z.union([z.literal(10), z.literal(60), z.literal(1_440)]).default(60);
@@ -30,6 +31,7 @@ const serviceRequestSchema = z.object({
 }).strict();
 const previewRequestSchema = z.object({
   command: z.literal("preview"),
+  reviewedToolPins,
   operationId: operationIdSchema,
   expectedRevision: revisionSchema,
   expectedDigest: digestSchema,
@@ -37,6 +39,7 @@ const previewRequestSchema = z.object({
 }).strict();
 const applyRequestSchema = z.object({
   command: z.literal("apply"),
+  reviewedToolPins,
   operationId: operationIdSchema,
   expectedRevision: revisionSchema,
   expectedDigest: digestSchema,

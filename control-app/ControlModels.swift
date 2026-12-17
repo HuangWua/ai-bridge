@@ -698,6 +698,17 @@ struct PrivateChatSummary: Codable, Sendable {
         let cliVersion: String?
         let textReceipt, delivery: String?
         let files: [SentFile]
+
+        var receiptSummary: String {
+            if status == "FAILED" {
+                return "失败提示 \(PrivateChatSummary.receiptLabel(textReceipt ?? delivery))"
+            }
+            let body = "正文 \(PrivateChatSummary.receiptLabel(textReceipt))"
+            if delivery == "FAILED" && textReceipt == "ACKED" {
+                return "\(body) · 文件未全部送达"
+            }
+            return "\(body) · 整体交付 \(PrivateChatSummary.receiptLabel(delivery))"
+        }
     }
 
     static func receiptLabel(_ value: String?) -> String {

@@ -100,7 +100,7 @@ export interface CodexAdapter {
   startThread(options: CodexThreadOptions): Promise<string>;
   resumeThread(threadId: string, options: CodexThreadOptions): Promise<string>;
   readThreadStatus(threadId: string): Promise<CodexThreadRuntimeStatus>;
-  readTurn(threadId: string, turnId: string, itemsView?: TurnItemsView): Promise<Turn | null>;
+  readTurn(threadId: string, turnId: string, itemsView?: TurnItemsView | "answer"): Promise<Turn | null>;
   readPersistedTurn(threadId: string, turnId: string, itemsView?: TurnItemsView): Promise<Turn | null>;
   releaseThread(threadId: string): Promise<CodexThreadReleaseResult>;
   archiveThread(threadId: string): Promise<void>;

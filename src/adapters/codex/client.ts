@@ -28,6 +28,8 @@ import type { ThreadReadResponse } from "../../generated/codex/v2/ThreadReadResp
 import type { TurnSteerParams } from "../../generated/codex/v2/TurnSteerParams.js";
 import type { TurnSteerResponse } from "../../generated/codex/v2/TurnSteerResponse.js";
 import type { ThreadTurnsListResponse } from "../../generated/codex/v2/ThreadTurnsListResponse.js";
+import type { ThreadItemsListResponse } from "../../generated/codex/v2/ThreadItemsListResponse.js";
+import type { TurnItemsView } from "../../generated/codex/v2/TurnItemsView.js";
 import type { ThreadUnsubscribeResponse } from "../../generated/codex/v2/ThreadUnsubscribeResponse.js";
 import type { ThreadArchiveResponse } from "../../generated/codex/v2/ThreadArchiveResponse.js";
 import type { ThreadListResponse } from "../../generated/codex/v2/ThreadListResponse.js";
@@ -42,7 +44,7 @@ import type { PluginInstalledResponse } from "../../generated/codex/v2/PluginIns
 import type { PluginDetail } from "../../generated/codex/v2/PluginDetail.js";
 import type { PluginReadResponse } from "../../generated/codex/v2/PluginReadResponse.js";
 import type { PluginSummary } from "../../generated/codex/v2/PluginSummary.js";
-import type { BridgeConfig } from "../../config/schema.js";
+import { MAX_INLINE_IMAGE_BYTES, type BridgeConfig } from "../../config/schema.js";
 import { BRIDGE_VERSION } from "../../version.js";
 import { safeError } from "../../security/redaction.js";
 import { diagnosticError } from "../../diagnostics/error.js";
@@ -60,6 +62,8 @@ import type {
   RpcId,
 } from "./types.js";
 
+const FRAME_BYTES = 4 * 1024 * 1024;
+
 interface RpcResponse {
   id: RpcId;
   result?: unknown;
@@ -67,6 +71,7 @@ interface RpcResponse {
 }
 
 interface PendingRequest {
+  method: string;
   resolve(value: unknown): void;
   reject(error: Error): void;
 }
@@ -429,14 +434,42 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     return response.thread.status.type;
   }
 
-  async readTurn(threadId: string, turnId: string, itemsView: "notLoaded" | "summary" | "full" = "summary") {
-    const response = await this.request<ThreadTurnsListResponse>("thread/turns/list", {
-      threadId,
-      limit: 20,
-      sortDirection: "desc",
-      itemsView,
+  // The last item is usually the answer. Even a summary of a turn includes
+  // the user's images, so do not load neighboring items into the same frame.
+  private async *turnItems(threadId: string, turnId: string) {
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    do {
+      const page: ThreadItemsListResponse = await this.request("thread/items/list", {
+        threadId, turnId, limit: 1, sortDirection: "desc", ...(cursor ? { cursor } : {}),
+      });
+      const [entry] = page.data;
+      if (!entry) return;
+      if (entry.turnId !== turnId || page.data.length !== 1)
+        throw new AgentOperationError("protocol-invalid", "返回的项目与请求轮次不符");
+      yield entry.item;
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new AgentOperationError("protocol-invalid", "轮次游标重复");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+  }
+
+  async readTurn(threadId: string, turnId: string, itemsView: TurnItemsView | "answer" = "summary") {
+    const { data: [turn] } = await this.request<ThreadTurnsListResponse>("thread/turns/list", {
+      threadId, limit: 1, sortDirection: "desc", itemsView: itemsView === "answer" ? "notLoaded" : itemsView,
     });
-    return response.data.find((turn) => turn.id === turnId) ?? null;
+    if (turn?.id !== turnId) return null;
+    if (itemsView !== "answer" || turn.status !== "completed" || turn.error) return turn;
+    const items = [];
+    for await (const item of this.turnItems(threadId, turnId)) {
+      if (item.type === "userMessage") break;
+      if (item.type !== "agentMessage") continue;
+      // Keep moderation on the tail. A native async question can precede
+      // an empty final message.
+      items.push(item);
+      if (item.delivery === "async" ? item.questions?.length : item.phase === "final_answer" && item.text.trim()) break;
+    }
+    return { ...turn, items, itemsView: "summary" as const };
   }
 
   async readPersistedTurn(threadId: string, turnId: string, itemsView: "notLoaded" | "summary" | "full" = "summary") {
@@ -583,9 +616,22 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     const skillInputs = options.inputs.filter(input => input.type === "skill");
     if (this.loadedThreadIds.get(options.threadId) !== options.cwd || options.writableRoots.length
       || skillInputs.length !== selected.length
-      || skillInputs.some((input, i) => input.name !== selected[i]!.name || input.path !== selected[i]!.path)
-      || options.inputs.some(input => input.type !== "text" && input.type !== "skill" && !(input.type === "image" && "url" in input
-        && /^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/]+=*$/u.test(input.url)))) throw new MemberPolicyMismatch("sandbox");
+      || skillInputs.some((input, i) => input.name !== selected[i]!.name || input.path !== selected[i]!.path))
+      throw new MemberPolicyMismatch("sandbox");
+    // Only verified inline images get extra space. Other input and inbound
+    // notifications keep the regular transport limit.
+    let rawBytes = 0, encodedBytes = 0;
+    for (const input of options.inputs) {
+      if (input.type === "text" || input.type === "skill") continue;
+      if (input.type !== "image" || !("url" in input) || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/]+={0,2}$/u.test(input.url))
+        throw new MemberPolicyMismatch("sandbox");
+      const data = input.url.slice(input.url.indexOf(",") + 1);
+      const size = Buffer.byteLength(data, "base64");
+      rawBytes += size;
+      if (size > this.config.limits.maxAttachmentBytes || rawBytes > Math.min(this.config.limits.maxTotalAttachmentBytes, MAX_INLINE_IMAGE_BYTES))
+        throw new Error("本轮图片超出附件限制");
+      encodedBytes += data.length;
+    }
     await Promise.all(selected.map(readSharedSkill));
     const response = await this.request<TurnStartResponse>("turn/start", {
       threadId: options.threadId,
@@ -598,7 +644,7 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
       effort: options.reasoningEffort,
       turnTrigger: "wecom_personal_bridge",
       ...(options.serviceTierForTurn !== undefined ? { serviceTierForTurn: options.serviceTierForTurn } : {}),
-    });
+    }, encodedBytes);
     const turnId = response?.turn?.id;
     // An invalid response does not prove the turn was rejected. Do not
     // publish a reference or invite a second start for the same request.
@@ -624,9 +670,14 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
         return "unavailable" as const;
       }
     }
-    const turn = await this.readTurn(threadId, expectedTurnId, "full").catch(() => null);
-    if (turn?.id === expectedTurnId && turn.items.some(item => item.type === "userMessage" && item.clientId === clientUserMessageId
-      && item.content.length === 1 && item.content[0]?.type === "text" && item.content[0].text === text)) return "applied" as const;
+    try {
+      for await (const item of this.turnItems(threadId, expectedTurnId)) {
+        if (item.type !== "userMessage") continue;
+        if (item.clientId === clientUserMessageId && item.content.length === 1
+          && item.content[0]?.type === "text" && item.content[0].text === text) return "applied" as const;
+        break;
+      }
+    } catch { /* No proof of acceptance. Never submit the same input again. */ }
     return "uncertain" as const;
   }
 
@@ -709,17 +760,17 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
       cwds,
       installSuggestionPluginNames: [],
     });
-    const plugins = new Map<string, InstalledPluginEntry>();
+    const plugins: InstalledPluginEntry[] = [];
     for (const marketplace of response.marketplaces) {
       for (const plugin of marketplace.plugins) {
-        if (plugin.installed) plugins.set(plugin.id, {
+        if (plugin.installed) plugins.push({
           marketplaceName: marketplace.name,
           marketplacePath: marketplace.path,
           summary: plugin,
         });
       }
     }
-    return [...plugins.values()].sort((left, right) => left.summary.name.localeCompare(right.summary.name));
+    return plugins.sort((left, right) => left.summary.name.localeCompare(right.summary.name));
   }
 
   async readInstalledPlugin(entry: InstalledPluginEntry): Promise<PluginDetail> {
@@ -756,11 +807,11 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     await this.write({ id: requestId, error: { code, message } });
   }
 
-  private async request<T = unknown>(method: string, params: unknown): Promise<T> {
+  private async request<T = unknown>(method: string, params: unknown, imageBytes = 0): Promise<T> {
     if (!this.process) throw new Error("Codex app-server is not running");
     const id = this.nextId++;
     const response = new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: value => resolve(value as T), reject });
+      this.pending.set(id, { method, resolve: value => resolve(value as T), reject });
     });
     const timer = setTimeout(() => {
       this.pending.get(id)?.reject(new Error(`Codex request timed out: ${method}`));
@@ -768,7 +819,7 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     const startedAt = Date.now();
     this.logger.debug({ event: "codex.rpc.started", outcome: "started", rpcMethod: method, rpcId: String(id) }, "Codex RPC started");
     try {
-      const [value] = await Promise.all([response, this.write({ method, id, params })]);
+      const [value] = await Promise.all([response, this.write({ method, id, params }, imageBytes)]);
       this.logger.debug({ event: "codex.rpc.completed", outcome: "succeeded", rpcMethod: method, rpcId: String(id), durationMs: Date.now() - startedAt }, "Codex RPC completed");
       return value;
     } catch (error) {
@@ -784,17 +835,33 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     await this.write({ method, params });
   }
 
-  private async write(message: unknown): Promise<void> {
+  private async write(message: unknown, imageBytes = 0): Promise<void> {
     const proc = this.process;
     if (!proc || proc.stdin.destroyed) throw new Error("Codex app-server transport is closed");
     const payload = `${JSON.stringify(message)}\n`;
-    if (Buffer.byteLength(payload, "utf8") > 4 * 1024 * 1024) throw new Error("Codex protocol frame exceeds 4 MiB");
+    if (Buffer.byteLength(payload, "utf8") > FRAME_BYTES + imageBytes) throw new Error("Codex protocol frame exceeds 4 MiB");
     if (!proc.stdin.write(payload)) await once(proc.stdin, "drain");
   }
 
   private handleLine(line: string): void {
-    if (Buffer.byteLength(line, "utf8") > 4 * 1024 * 1024) {
-      this.logger.error({ event: "codex.protocol.frame_rejected", outcome: "discarded", reason: "oversized" }, "Rejected oversized Codex protocol frame");
+    const bytes = Buffer.byteLength(line, "utf8");
+    if (bytes > FRAME_BYTES) {
+      // Large inline images are echoed back twice. These notifications carry
+      // our own input, never an answer or an acknowledgement.
+      const prefix = line.slice(0, 128);
+      if (/^\{"method":"item\/(?:started|completed)","params":\{"item":\{"type":"userMessage",/u.test(prefix)) {
+        this.logger.debug({ event: "codex.protocol.input_echo_skipped", bytes }, "Skipped oversized input echo");
+        return;
+      }
+      // The stdio response starts with its numeric client id. Never search an
+      // oversized notification or the nested payload for an unrelated id.
+      const header = /^\{\s*"id"\s*:\s*(\d+)\s*,\s*"(?:result|error)"\s*:/u.exec(prefix);
+      const id = header ? Number(header[1]) : undefined;
+      const request = id === undefined ? undefined : this.pending.get(id);
+      if (request) request.reject(["thread/start", "thread/resume", "turn/start"].includes(request.method)
+        ? new AgentOperationError("ack-uncertain", "Codex 启动回执超过 4 MiB，无法确认是否已受理")
+        : new Error("Codex response exceeds 4 MiB"));
+      this.logger.error({ event: "codex.protocol.frame_rejected", outcome: "discarded", reason: "oversized", bytes, rpcId: id }, "Rejected oversized Codex protocol frame");
       return;
     }
     let message: Record<string, unknown>;

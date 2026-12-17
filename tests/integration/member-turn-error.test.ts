@@ -8,6 +8,55 @@ import { memberEngineFixture } from "../fakes/member-engine.js";
 import { FakeAgent } from "../fakes/agent.js";
 import { FakeCodex, waitFor } from "../helpers.js";
 
+for (const route of ["both", "item", "terminal", "late", "status", "contradiction", "partial", "foreign", "restricted", "conflict", "interrupted"] as const) {
+  test("只采用本轮已完成的可见终稿，历史接口不可用 " + route, async t => {
+    const text = "本轮完整答复。";
+    const item = { type: "agentMessage", id: "final", phase: "final_answer", text,
+      memoryCitation: null, moderation: null, delivery: null, questions: null } as const;
+    class Engine extends FakeCodex { readonly memberToolIsolation = true; }
+    let complete!: () => void;
+    const agent = new Engine((client, options, turnId) => {
+      const threadId = options.threadId;
+      const turn = client.turns.get(turnId)!;
+      const other = route === "foreign";
+      if (route !== "terminal") client.emitNotification({ method: "item/completed", params: {
+        threadId, turnId: other ? "other" : turnId, completedAtMs: Date.now(),
+        item: route === "partial" ? { ...item, phase: "partial_answer" } : item,
+      } });
+      complete = () => client.emitNotification({ method: "turn/completed", params: { threadId, turn: {
+        ...turn, status: route === "interrupted" ? "interrupted" : "completed", error: null,
+        items: route === "restricted" ? [{ ...item, moderation: { display: null, moderated: true, promptWellbeingResults: null } }]
+          : route === "conflict" ? [{ ...item, id: "second" }]
+          : route === "both" || route === "terminal" ? [item] : [],
+      } } });
+      if (!["late", "status", "contradiction"].includes(route)) complete();
+      else client.threadStatuses.set(threadId, "idle");
+    });
+    const read = t.mock.method(agent, "inspectTurn", async (_: string, id: string, view?: string) => {
+      if (route === "late") { setImmediate(complete); return new Promise<never>(() => {}); }
+      if (route === "status" || route === "contradiction") {
+        assert.equal(view, "status");
+        return { id, status: "completed" as const, items: [], error: route === "status" ? null : { message: "synthetic" } };
+      }
+      throw new Error("synthetic history timeout");
+    });
+    const { send, db, channel } = await memberEngineFixture(t, {
+      async warmup() {}, async listSkills() { return []; }, async createAgent() { return agent; },
+    });
+    await send("合成回读样例", "member", true);
+    await waitFor(() => db.latestTask("member")?.deliveryStatus === "DELIVERED");
+    const task = db.latestTask("member")!;
+    const success = ["both", "item", "terminal", "late", "status"].includes(route);
+    assert.equal(task.status, success ? "SUCCEEDED" : "FAILED");
+    assert.equal(task.resultText, success ? text : null);
+    assert.equal(agent.turnOptions.length, 1);
+    if (success) assert.equal(read.mock.callCount(), route === "late" || route === "status" ? 1 : 0);
+    const finished = channel.channels.flatMap(c => c.updates).filter(u => u.finish);
+    assert.equal(finished.length, 1);
+    assert.equal(finished[0]!.content.includes(text), success);
+  });
+}
+
 // The CLI can briefly report an empty interrupted turn immediately after
 // accepting it. A history snapshot alone must not close the active writer.
 for (const mode of ["active", "streaming", "late-history", "lost-event", "probe-failed", "probe-stalled", "cancel", "interrupted"] as const) {

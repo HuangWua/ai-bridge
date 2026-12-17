@@ -23,7 +23,7 @@ export function conversationResult(text: string, fileCount: number,
   if (!excerpt && !/[\[`|<>~]/u.test(body.slice(0, 600))) {
     excerpt = truncateUtf8(body, 1200, "…");
   }
-  if (!allowFile) return { payload: (excerpt ? excerpt + "\n\n" : "") + "正文超过消息长度。本次不生成文件，可以指定一段继续查看。", resultNeedsFile: false };
+  if (!allowFile) return { payload: (excerpt ? excerpt + "\n\n" : "") + "正文超过消息长度，可以指定一段继续查看。" + suffix, resultNeedsFile: false };
   return { payload: (excerpt ? excerpt + "\n\n" : "") + "完整正文见 `result.md`。" + suffix, resultNeedsFile: true };
 }
 
@@ -43,9 +43,12 @@ export function deliveryNotice(problems: string[], confirmed: string[]) {
   return [...problems, ...confirmed.map(name => "《" + name + "》企微已确认发送。")].join("\n\n");
 }
 
-export function deliverySummary(phase: string, result: DeliveryStatus, files: { name: string; status: DeliveryStatus }[]) {
+export function deliverySummary(phase: string, result: DeliveryStatus, files: { name: string; status: DeliveryStatus }[], bodyConfirmed = false) {
   const labels = { DELIVERED: "企微已确认发送", FAILED: "未发出", PENDING: "等待发送", NOT_STARTED: "尚未发送", UNCERTAIN: "发送结果待核对" };
+  const missingFiles = result === "FAILED" && bodyConfirmed;
   const next = result === "UNCERTAIN" ? "请先查看聊天记录。确认缺少某份文件后，可以回复“没收到，重发 文件名”。"
+    : missingFiles ? (files.some(f => f.status === "FAILED") ? "可以回复“补发 文件名”单独领取。" : "")
     : result === "DELIVERED" || result === "PENDING" ? "" : "可以回复“查看结果”或“补发 文件名”。";
-  return [phase + "。" + labels[result] + "。", ...files.map(f => f.name + " · " + labels[f.status]), next].filter(Boolean).join("\n");
+  const summary = missingFiles ? "正文已发送，文件未全部送达" : labels[result];
+  return [phase + "。" + summary + "。", ...files.map(f => f.name + " · " + labels[f.status]), next].filter(Boolean).join("\n");
 }

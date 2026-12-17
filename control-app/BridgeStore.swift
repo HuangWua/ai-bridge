@@ -124,8 +124,12 @@ final class BridgeStore: ObservableObject {
             }
         }
     }
-    @Published private(set) var draft: JSONValue?
-    @Published private(set) var inventory: CapabilityInventory?
+    @Published private(set) var draft: JSONValue? {
+        didSet { invalidateSharingEdits() }
+    }
+    @Published private(set) var inventory: CapabilityInventory? {
+        didSet { invalidateSharingEdits() }
+    }
     @Published private(set) var inventoryRefreshing = false
     @Published private(set) var inventoryRefreshWarning: String?
     @Published private(set) var preview: ConfigPreview?
@@ -151,11 +155,16 @@ final class BridgeStore: ObservableObject {
     private var draftBaseConfig: JSONValue?
     private var draftBaseDigest: String?
     private var draftBaseRevision: Int?
+    // Only explicit confirmations from the current draft go to preview/apply.
+    private var reviewedTools: [String: String] = [:]
+    private(set) var sharingGeneration = 0
+    private(set) var lastSharingAddition: [SharingItem] = []
+    private var reviewedToolPins: JSONValue { .array(reviewedTools.values.sorted().map(JSONValue.string)) }
     private var inventoryContext: JSONValue?
     private var diagnosticOperationId: String?
     private var inventoryRefreshTask: Task<Void, Never>?
     private var inventoryRefreshId: UUID?
-    private var hasScannedInventory = false
+    private(set) var hasScannedInventory = false
 
     init(
         client: (any ControlRequesting)? = try? ControlClient.bundled(),
@@ -175,6 +184,19 @@ final class BridgeStore: ObservableObject {
 
     var draftChangeCount: Int {
         draftChangePaths.count
+    }
+
+    var sharingChanges: (total: Int, added: Int, removed: Int, updated: Int, other: Int) {
+        let paths = draftChangePaths
+        var result = (total: paths.count, added: 0, removed: 0, updated: 0, other: 0)
+        for path in paths {
+            if !path.starts(with: ["members", "sharing"]) { result.other += 1 }
+            else if path.count != 4 || SharingKind(rawValue: path[2]) == nil { result.updated += 1 }
+            else if draftBaseConfig?.value(at: path) == nil { result.added += 1 }
+            else if draft?.value(at: path) == nil { result.removed += 1 }
+            else { result.updated += 1 }
+        }
+        return result
     }
 
     var messageDesignChangeCount: Int {
@@ -441,9 +463,11 @@ final class BridgeStore: ObservableObject {
             self.inventory = inventory
             self.hasScannedInventory = true
             self.inventoryContext = context
-            self.notice = inventory.warnings.isEmpty
-                ? StoreNotice(tone: .success, message: "共享清单已基于当前草稿刷新。")
-                : StoreNotice(tone: .warning, message: "本机能力扫描完成，但发现 \(inventory.warnings.count) 项警告；请在共享范围页查看详情。")
+        }
+        // Keep the retry and the diagnostic together on the sharing page.
+        if inventory == nil, let errorMessage {
+            inventoryRefreshWarning = errorMessage
+            self.errorMessage = nil
         }
     }
 
@@ -463,6 +487,7 @@ final class BridgeStore: ObservableObject {
             let preview: ConfigPreview = try await self.readPage(.request("preview", fields: [
                 "expectedRevision": .number(Double(baseRevision)),
                 "expectedDigest": .string(baseDigest),
+                "reviewedToolPins": self.reviewedToolPins,
                 "draft": draft,
             ]), as: ConfigPreview.self)
             guard self.draft == draft, self.draftBaseDigest == baseDigest else {
@@ -494,6 +519,7 @@ final class BridgeStore: ObservableObject {
                 "expectedRevision": .number(Double(baseRevision)),
                 "expectedDigest": .string(baseDigest),
                 "confirmedChangeDigest": .string(preview.changeDigest),
+                "reviewedToolPins": self.reviewedToolPins,
                 "draft": draft,
             ]), as: ConfigApplyResult.self)
             // The apply call assigns a fresh updatedAt, so its full candidate digest can differ from the preview.
@@ -822,16 +848,43 @@ final class BridgeStore: ObservableObject {
     func sharedItems(_ kind: SharingKind) -> [SharingItem] {
         let rows = inventoryIsCurrent ? inventory?.items.filter { $0.kind == kind } ?? [] : []
         let keys = Set(rows.map(\.key))
-        let missing = kind.selections(draft).keys.filter { !keys.contains($0) }.sorted()
+        // A pending removal must remain inspectable even when the source is offline.
+        let missing = Set(kind.selections(draft).keys).union(kind.selections(snapshot?.config).keys)
+            .subtracting(keys).sorted()
         return rows + missing.map { .offline($0, kind: kind) }
+    }
+
+    private func invalidateSharingEdits() {
+        sharingGeneration += 1
+        lastSharingAddition = []
+    }
+
+    @discardableResult
+    func applySharingBatch(_ batch: SharingBatch) -> Bool {
+        guard batch.generation == sharingGeneration, !draftConflict, !isBusy,
+              let kind = batch.targets.first?.item.kind else { return false }
+        let selected = kind.selections(draft)
+        guard batch.targets.allSatisfy({ row in
+            row.item.kind == kind && row.item.source == batch.source && selected[row.item.key] == row.pin
+        }) else { return false }
+        let items = batch.targets.map(\.item)
+        chooseShared(items, enabled: batch.action != .remove, reconfirm: batch.action == .renew)
+        guard sharingGeneration != batch.generation else { return false }
+        // Only ordinary additions can be undone. Never restore revoked or superseded grants.
+        if batch.action == .add { lastSharingAddition = items }
+        return true
+    }
+
+    func undoSharingAddition() {
+        guard !isBusy, inventoryIsCurrent, !lastSharingAddition.isEmpty else { return }
+        chooseShared(lastSharingAddition, enabled: false)
     }
 
     func chooseShared(_ rows: [SharingItem], enabled: Bool, reconfirm: Bool = false) {
         guard !draftConflict, let kind = rows.first?.kind, rows.allSatisfy({ $0.kind == kind }) else { return }
         if enabled {
             guard inventoryIsCurrent, let inventory,
-                  rows.allSatisfy({ $0.canSelect && inventory.items.contains($0) }),
-                  rows.allSatisfy({ $0.canSelectInBulk || (reconfirm && rows.count == 1 && $0.selected) }) else { return }
+                  rows.allSatisfy({ $0.canSelectInBulk && inventory.items.contains($0) }) else { return }
         }
         var selected = kind.selections(draft)
         for row in rows {
@@ -840,8 +893,19 @@ final class BridgeStore: ObservableObject {
                 if alreadySelected != reconfirm { continue }
             }
             selected[row.key] = enabled ? row.pin : nil
+            if kind == .tools { reviewedTools[row.key] = nil }
         }
         if selected != kind.selections(draft) { set(.object(selected.mapValues(JSONValue.string)), at: kind.path) }
+    }
+
+    func confirmReviewedTool(_ row: SharingItem) {
+        guard !draftConflict, inventoryIsCurrent, inventory?.items.contains(row) == true,
+              row.kind == .tools, row.review != nil, row.canSelect, let pin = row.pin else { return }
+        var selected = SharingKind.tools.selections(draft)
+        guard selected[row.key] != pin else { return }
+        selected[row.key] = pin
+        reviewedTools[row.key] = pin
+        set(.object(selected.mapValues(JSONValue.string)), at: SharingKind.tools.path)
     }
 
     var readOnlyRoots: [String] {
@@ -1175,7 +1239,6 @@ final class BridgeStore: ObservableObject {
         inventoryRefreshTask?.cancel()
         inventoryRefreshTask = nil
         inventoryRefreshing = false
-        inventoryRefreshWarning = nil
     }
 
     private func adopt(_ fresh: ControlSnapshot) {
@@ -1188,6 +1251,7 @@ final class BridgeStore: ObservableObject {
         draftBaseDigest = fresh.digest
         draftBaseRevision = fresh.config.value(at: ["revision"])?.intValue ?? fresh.service.runtime.configRevision
         draft = fresh.config
+        reviewedTools.removeAll()
         preview = nil
         draftConflict = false
         reselectSessionContext()
@@ -1201,6 +1265,7 @@ final class BridgeStore: ObservableObject {
 
     private func invalidateInventory() {
         cancelInventoryRefresh()
+        inventoryRefreshWarning = nil
         inventory = nil
         inventoryContext = nil
     }

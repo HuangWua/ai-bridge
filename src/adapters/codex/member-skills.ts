@@ -9,6 +9,7 @@ import { canonicalDigest } from "../../config/canonical.js";
 import type { TrustedPluginFingerprint } from "../../config/plugin-trust.js";
 import type { SkillMetadata } from "../../generated/codex/v2/SkillMetadata.js";
 import { isPathInside } from "../../security/paths.js";
+import { installedPluginRoot } from "./installed-plugin.js";
 
 export class SkillSourceError extends Error {}
 
@@ -135,9 +136,8 @@ export async function sharedSkill(skill: SkillMetadata, project: string | null, 
   let origin = skill.path;
   if (pluginId) {
     if (!plugin || plugin.id !== pluginId) throw new SkillSourceError("本地插件无法核对");
-    const [pluginName, market] = pluginId.split("@");
     origin = path.join(plugin.sourceRoot, "skills", common);
-    const installed = path.join(home, "plugins/cache", market!, pluginName!, plugin.version, "skills", common);
+    const installed = path.join(installedPluginRoot(pluginId, plugin.version), "skills", common);
     if (skill.path !== origin && skill.path !== installed) throw new SkillSourceError("技能来源不匹配");
   } else if (repo ? path.join(repo, common) !== skill.path
     : skill.scope !== "user" || ![home, path.join(homedir(), ".agents")].some(root => path.join(root, "skills", common) === skill.path)) {
@@ -156,7 +156,7 @@ export async function sharedSkill(skill: SkillMetadata, project: string | null, 
   const key = skillKey(skill);
   // The cache version and wording can change. The origin, invocation mode,
   // dependency contracts and the readable files are the durable grant.
-  const pin = canonicalDigest({ key, origin, explicitOnly, dependencies: dependencies.map(canonicalDigest).sort(),
+  const pin = canonicalDigest({ key, origin: plugin?.packageOrigin ?? origin, explicitOnly, dependencies: dependencies.map(canonicalDigest).sort(),
     references: references === "shared-directory" ? references : Object.keys(references ?? {}).sort() });
   return { key, pin, origin, name, description, pluginId, enabled: true, explicitOnly, requires,
     path: skill.path, ...(repo ? { root: repo } : {}), ...(references ? { references } : {}),

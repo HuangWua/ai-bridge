@@ -38,6 +38,8 @@ struct PreviewGallery {
                     try await render(page, name)
                     try await render(page, "\(name)-compact", width: 840, height: 600)
                 }
+                try await render(.capabilities, "capabilities-setup", scenario: .empty, width: 840, height: 600)
+                try await render(.capabilities, "capabilities-dark", width: 840, height: 600)
                 try await render(.overview, "empty", scenario: .empty)
                 try await render(.overview, "offline", scenario: .offline)
                 try await render(.overview, "missing", scenario: .missing, width: 1440, height: 1000)
@@ -49,7 +51,7 @@ struct PreviewGallery {
                 try await render(.settings, "conversation-output-compact", width: 840, height: 680, messageTab: .output)
                 try await render(.settings, "messages", width: 1512, height: 900, messageTab: .delivery)
                 try await render(.settings, "messages-compact", width: 840, height: 680, messageTab: .delivery)
-                print("AI Bridge · 5 pages + message settings · 4 states · 21 native snapshots")
+                print("AI Bridge · 5 pages + message settings · 4 states · 23 native snapshots")
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data("Preview failed: \(error)\n".utf8))
@@ -62,6 +64,19 @@ struct PreviewGallery {
     enum Failure: Error { case invalidSample, lostDraft, allowedMutation, noImage, missedControl(String) }
 
     static func smoke() async throws {
+        var navigation = SharingNavigation(page: .skills)
+        navigation.skills.query = SharingQuery(search: "notes", filter: .dependency, selectedOnly: true)
+        navigation.tools.query.source = "original"
+        navigation.skills.folded["local"] = true
+        navigation.skills.anchor.row = ("skills:local/notes", "local", .top)
+        navigation.locate(.tools, source: "library")
+        guard navigation.current == .tools, navigation.results.query == SharingQuery(source: "library") else {
+            throw Failure.missedControl("dependency lookup")
+        }
+        navigation.lookup = nil
+        guard navigation.current == .skills, navigation.skills.query == SharingQuery(search: "notes", filter: .dependency, selectedOnly: true),
+              navigation.tools.query.source == "original", navigation.skills.folded["local"] == true,
+              navigation.skills.anchor.row?.id == "skills:local/notes" else { throw Failure.lostDraft }
         for scenario in PreviewScenario.allCases {
             let client = PreviewClient(scenario: scenario)
             let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
@@ -136,9 +151,12 @@ struct PreviewGallery {
                 }
                 .disclosureGroupStyle(ConsoleDisclosureStyle())
                 .frame(width: 400, height: 160, alignment: .topLeading)
-                SharedChoiceRow(title: "共享测试", selected: $state.picked) {
-                    HStack { Text("共享测试"); Spacer(); Text("可选") }
-                }.frame(width: 400, height: 40)
+                let item = SharingItem(kind: .tools, key: "test/read", name: "共享测试", source: "test",
+                    pluginId: nil, route: "native", pin: String(repeating: "a", count: 64), requires: [],
+                    status: "原生", selected: false, verified: false)
+                SharingChoice(row: SharingRow(item: item, pin: state.picked ? item.pin : nil, applied: nil,
+                    missing: [], failedCheck: false, visible: false, lastCall: nil), selected: $state.picked,
+                    showPlugin: false, groupedFailure: false, confirm: {}, locateDependency: { _ in }).frame(width: 400, height: 40)
             }
         }
     }
@@ -172,10 +190,10 @@ struct PreviewGallery {
         func click(_ x: CGFloat, _ y: CGFloat) async throws {
             try await PreviewGallery.click(in: window, x: x, y: y)
         }
-        for x: CGFloat in [18, 190, 356] {
+        for _ in 0..<2 {
             let previous = state.picked
-            try await click(x, 180)
-            guard previous != state.picked, !state.expanded else { throw Failure.missedControl("choice at \(x)") }
+            try await click(26, 180)
+            guard previous != state.picked, !state.expanded else { throw Failure.missedControl("sharing checkbox") }
         }
         for x: CGFloat in [14, 52, 205, 388, 52] {
             let previous = state.expanded
@@ -203,7 +221,17 @@ struct PreviewGallery {
             try await Task.sleep(for: .milliseconds(100))
             guard state.length == expected, state.expanded else { throw Failure.missedControl("entry \(input)") }
         }
-        print("AI Bridge · Native choice row, disclosure, step buttons and numeric entry verified")
+        try await click(86, 180)
+        try await Task.sleep(for: .milliseconds(180))
+        guard !state.picked, let details = window.childWindows?.first,
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: details.windowNumber,
+                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
+        else { throw Failure.missedControl("read-only sharing details") }
+        if !details.performKeyEquivalent(with: escape) { details.sendEvent(escape) }
+        try await Task.sleep(for: .milliseconds(260))
+        guard !state.picked, window.childWindows?.isEmpty != false else { throw Failure.missedControl("escape sharing details") }
+        print("AI Bridge · Separate sharing checkbox and details, disclosure, step buttons and numeric entry verified")
     }
 
     static func render(_ page: ConsolePage, _ name: String, scenario: PreviewScenario = .active,
@@ -219,7 +247,7 @@ struct PreviewGallery {
         let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
         await store.refresh()
         guard store.snapshot != nil else { throw Failure.invalidSample }
-        if page == .capabilities { await store.refreshInventory() }
+        if page == .capabilities && name != "capabilities-setup" { await store.refreshInventory() }
         store.dismissNotice()
         if name == "engines-compact" {
             store.setString(["members", "model"], value: "offline-demo-model-with-a-very-long-display-name-unlisted-1234567890")
@@ -229,7 +257,9 @@ struct PreviewGallery {
         let content = width == 840 || messageTab != nil
             ? AnyView(ConsoleRootView(store: store, initialPage: page, initialMessageTab: messageTab))
             : AnyView(DemoConsole(scenario: scenario, page: page, preparedStore: store))
-        let view = NSHostingView(rootView: content.preferredColorScheme(.light))
+        let darkSystem = name == "capabilities-dark"
+        if darkSystem { window.appearance = NSAppearance(named: .darkAqua) }
+        let view = NSHostingView(rootView: content)
         window.contentView = view
         window.setContentSize(size)
         window.orderBack(nil)
@@ -248,6 +278,45 @@ struct PreviewGallery {
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try data.write(to: output.appendingPathComponent(name + ".png"), options: .atomic)
         print("\(name) \(bitmap.pixelsWide)×\(bitmap.pixelsHigh)")
+        if darkSystem {
+            // Sample the empty canvas between the sidebar and content, across backing scales.
+            func checkLightAppearance() throws {
+                let x = 210 * bitmap.pixelsWide / Int(width)
+                guard window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua,
+                      let color = bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB),
+                      color.brightnessComponent > 0.9 else { throw Failure.missedControl("fixed light appearance") }
+            }
+            try checkLightAppearance()
+            for y: CGFloat in [156, 203] {
+                try await click(in: window, x: 96, y: y)
+                try await Task.sleep(for: .milliseconds(240))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                try checkLightAppearance()
+            }
+            print("AI Bridge · Light appearance preserved across navigation on a dark system")
+        }
+        if name == "capabilities-compact" {
+            guard let find = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3),
+                  window.performKeyEquivalent(with: find) else { throw Failure.missedControl("sharing find shortcut") }
+            try await Task.sleep(for: .milliseconds(180))
+            guard let search = window.firstResponder as? NSTextView, !store.hasChanges else { throw Failure.missedControl("sharing search focus") }
+            search.insertText("handbook/lookup", replacementRange: search.selectedRange())
+            try await Task.sleep(for: .milliseconds(240))
+            // The one matching row requires a separate read-only confirmation.
+            try await click(in: window, x: 246, y: 264)
+            try await Task.sleep(for: .milliseconds(260))
+            guard let prompt = window.attachedSheet, !store.hasChanges,
+                  let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: prompt.windowNumber,
+                      context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)
+            else { throw Failure.missedControl("first grant review") }
+            prompt.sendEvent(enter)
+            try await Task.sleep(for: .milliseconds(330))
+            guard window.attachedSheet == nil && !store.hasChanges else { throw Failure.missedControl("return must not grant access") }
+            print("AI Bridge · Sharing search, manual review and safe default verified")
+        }
         if name == "contexts-compact" {
             func scrollViews(_ root: NSView) -> [NSScrollView] {
                 root.subviews.compactMap { $0 as? NSScrollView } + root.subviews.flatMap(scrollViews)

@@ -220,11 +220,15 @@ export function codexNotificationToAgent(notification: ServerNotification): Agen
     case "hook/started": return { type: "hookStarted", ...ids };
     case "hook/completed": return { type: "hookCompleted", ...ids };
     case "error": return { type: "error", ...ids, message: codexTurnError(notification.params.error).message, willRetry: notification.params.willRetry };
-    case "turn/completed": return {
-      type: "turnCompleted", ...ids, turnId: notification.params.turn.id,
-      status: notification.params.turn.status,
-      error: notification.params.turn.error ? codexTurnError(notification.params.turn.error).message : null,
-    };
+    case "turn/completed": {
+      const turn = notification.params.turn;
+      const items = turn.items?.filter(item => item.type === "agentMessage");
+      return {
+        type: "turnCompleted", ...ids, turnId: turn.id, status: turn.status,
+        error: turn.error ? codexTurnError(turn.error).message : null,
+        ...(turn.status === "completed" && items?.length ? { messages: codexTurnToAgent({ ...turn, items }).items } : {}),
+      };
+    }
     default: return null;
   }
 }
@@ -418,8 +422,11 @@ export class CodexAgentAdapter implements AgentAdapter {
   async interruptTurn(conversationId: string, turnId: string): Promise<void> {
     try { await this.client.interrupt(conversationId, turnId); } catch (error) { translateError(error); }
   }
-  async inspectTurn(conversationId: string, turnId: string, view?: "summary" | "full"): Promise<AgentTurn | null> {
-    try { const turn = await this.client.readTurn(conversationId, turnId, view); return turn ? codexTurnToAgent(turn) : null; } catch (error) { translateError(error); }
+  async inspectTurn(conversationId: string, turnId: string, view?: "summary" | "full" | "status" | "answer"): Promise<AgentTurn | null> {
+    try {
+      const turn = await this.client.readTurn(conversationId, turnId, view === "status" ? "notLoaded" : view);
+      return turn ? codexTurnToAgent(turn) : null;
+    } catch (error) { translateError(error); }
   }
   async inspectPersistedTurn(conversationId: string, turnId: string, view?: "summary" | "full"): Promise<AgentTurn | null> {
     try { const turn = await this.client.readPersistedTurn(conversationId, turnId, view); return turn ? codexTurnToAgent(turn) : null; } catch (error) { translateError(error); }

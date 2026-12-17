@@ -38,7 +38,8 @@ test("local plugin trust pins package content and the resolved MCP runtime", asy
 
   try {
     const first = await fingerprintLocalPlugin(pluginSummary(pluginRoot));
-    assert.deepEqual(first.mcpServers.sample, { command: launcher, args: ["--stdio"] });
+    assert.deepEqual(first.mcpServers.sample, { command: launcher, args: ["--stdio"], enabled: false,
+      enabled_tools: ["ignored-by-bridge"] });
     assertTrustedPlugin({
       enabled: true,
       sourceType: first.sourceType,
@@ -77,10 +78,10 @@ test("local plugin trust rejects writable packages and package symlinks", async 
   await writeFile(manifest, JSON.stringify({ mcpServers: {} }), { mode: 0o600 });
   try {
     await chmod(manifest, 0o666);
-    await assert.rejects(fingerprintLocalPlugin(pluginSummary(pluginRoot)), /group\/world writable/);
+    await assert.rejects(fingerprintLocalPlugin(pluginSummary(pluginRoot)), /允许其他用户写入/);
     await chmod(manifest, 0o600);
     await symlink(path.join(directory, "outside"), path.join(pluginRoot, "linked-skill"));
-    await assert.rejects(fingerprintLocalPlugin(pluginSummary(pluginRoot)), /cannot contain symbolic links/);
+    await assert.rejects(fingerprintLocalPlugin(pluginSummary(pluginRoot)), /符号链接/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

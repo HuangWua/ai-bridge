@@ -9,9 +9,9 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { prepareMemberEngine, requireMemberCapabilities } from "../agents/member-engine.js";
-import { AgentOperationError, type AgentAdapter, type AgentInput, type AgentPrompt, type AgentSkill, type AgentTokenUsage, type AgentTurnFailureKind } from "../agents/types.js";
+import { AgentOperationError, type AgentAdapter, type AgentInput, type AgentItem, type AgentPrompt, type AgentSkill, type AgentTokenUsage, type AgentTurnFailureKind } from "../agents/types.js";
 import { AttachmentExtractor } from "../attachments/extract.js";
-import type { BridgeConfig } from "../config/schema.js";
+import { MAX_INLINE_IMAGE_BYTES, type BridgeConfig } from "../config/schema.js";
 import { findModel, resolveTurnServiceTier } from "../domain/models.js";
 import { sha256 } from "../utils/ids.js";
 import { ThreadBindingService } from "../context/thread-binding-service.js";
@@ -38,7 +38,20 @@ export class ConfirmedMemberTurnFailure extends Error {
   constructor(readonly kind: AgentTurnFailureKind | "interrupted") { super("本轮未完成"); }
 }
 
-interface TurnWatch { completion: AbortController; activity?: boolean }
+interface TurnWatch { completion: AbortController; activity?: boolean; messages: AgentItem[] }
+
+function answerFrom(items: AgentItem[], onQuestions: (questions: AgentPrompt[]) => Promise<never>) {
+  const questions = items.flatMap(item => item.type === "userQuestion" ? item.questions : []);
+  if (questions.length) return onQuestions(questions);
+  if (items.some(item => item.type === "unsupported" && item.sourceType === "restrictedAgentMessage"))
+    throw new Error("本轮回复不能展示");
+  // The same final message can arrive in both item/completed and turn/completed.
+  const final = items.filter(item => item.type === "agentMessage" && item.phase === "final_answer");
+  if (new Set(final.map(item => item.id)).size > 1) throw new Error("回答格式错误");
+  const last = final.at(-1);
+  if (last?.type === "agentMessage" && typeof last.text !== "string") throw new Error("回答格式错误");
+  return last?.type === "agentMessage" ? last.text : undefined;
+}
 
 async function readAnswer(agent: AgentAdapter, db: BridgeDatabase, taskId: string, conversationId: string,
   turnId: string, signal: AbortSignal, watch: TurnWatch,
@@ -67,12 +80,21 @@ async function readAnswer(agent: AgentAdapter, db: BridgeDatabase, taskId: strin
         }
       }
       if (terminal.reason === "interrupted") throw new ConfirmedMemberTurnFailure("interrupted");
+      if (terminal.reason === "completed") {
+        const answer = await answerFrom(watch.messages, onQuestions);
+        if (answer?.trim()) return answer;
+      }
       // A notification may be lost, or lead persisted history. Reconcile only
-      // the acknowledged turn, never replay the original request.
-      const turn = await cancellable(signal, () => agent.inspectTurn(conversationId, turnId, "full")).catch(error => {
+      // the acknowledged turn. A terminal event supersedes a pending idle probe.
+      const probing = !terminal.aborted;
+      const cached = watch.messages.some(item => item.type === "agentMessage" && item.phase === "final_answer" && item.text?.trim());
+      const turn = await cancellable(probing ? wake : signal, () => agent.inspectTurn(conversationId, turnId, cached ? "status" : "answer")).catch(error => {
+        if (probing && terminal.aborted) return null;
         if (error instanceof AgentOperationError && error.kind === "other") return null;
         throw error;
       });
+      signal.throwIfAborted();
+      if (probing && terminal.aborted) continue;
       if (turn && turn.id !== turnId) throw new Error("轮次不匹配");
       if (turn?.status === "failed" && terminal.reason !== "completed") {
         if (turn.error && turn.failureKind) {
@@ -84,13 +106,9 @@ async function readAnswer(agent: AgentAdapter, db: BridgeDatabase, taskId: strin
         throw new Error("本轮执行失败");
       }
       if (turn?.status === "completed" && (!terminal.aborted || terminal.reason === "completed")) {
-        // The exact completed turn can reach storage before item/completed
-        // arrives. A structured question takes precedence over the empty tail.
-        const questions = turn.items.flatMap(item => item.type === "userQuestion" ? item.questions : []);
-        if (questions.length) return await onQuestions(questions);
-        const final = turn.items.filter(item => item.type === "agentMessage" && item.phase === "final_answer");
-        if (final.length > 1) throw new Error("回答格式错误");
-        if (final[0]?.type === "agentMessage") return final[0].text;
+        if (turn.error) throw new Error("完成状态与错误信息冲突");
+        const answer = await answerFrom([...watch.messages, ...turn.items], onQuestions);
+        if (answer !== undefined) return answer;
       }
       if (turn?.status === "inProgress" && !terminal.aborted) {
         missingSince = undefined;
@@ -118,6 +136,9 @@ async function memberAttachments(config: BridgeConfig, db: BridgeDatabase, task:
   if (files.length) progress.update(db.updateTask(task.id, { phase: "正在解析附件" }));
   if (files.length > config.limits.maxAttachmentsPerTask || files.reduce((n, f) => n + f.sizeBytes, 0) > config.limits.maxTotalAttachmentBytes) {
     throw new Error("附件总量超限");
+  }
+  if (files.reduce((n, f) => n + (f.kind === "image" ? f.sizeBytes : 0), 0) > MAX_INLINE_IMAGE_BYTES) {
+    throw new TaskPreflightError("IMAGE_SIZE", "本次图片合计超过 50 MiB，请分批发送。");
   }
   for (const [index, file] of files.entries()) {
     signal.throwIfAborted();
@@ -251,12 +272,16 @@ export async function runMemberWorkflow(agent: AgentAdapter, files: TaskFiles, d
         || !bound || event.conversationId !== bound.codexThreadId) return;
       const turn = active;
       if (turn) void turn.started.then(id => {
-        if (turn !== active || execution.aborted || id !== event.turnId) return;
+        if (turn !== active || execution.aborted || id !== event.turnId || turn.completion.signal.aborted) return;
         if (event.type === "turnCompleted") {
+          if (event.status === "completed" && event.error !== null) {
+            failure.abort(new AgentOperationError("protocol-invalid", "完成状态与错误信息冲突"));
+            return;
+          }
+          if (event.messages) turn.messages.push(...event.messages);
           if (event.status !== "inProgress") turn.completion.abort(event.status);
           return;
         }
-        if (turn.completion.signal.aborted) return;
         turn.activity = true;
         const current = db.getTask(task.id);
         if (current?.status !== "RUNNING" || current.codexTurnId !== id) return;
@@ -271,6 +296,11 @@ export async function runMemberWorkflow(agent: AgentAdapter, files: TaskFiles, d
           turn.answering = true;
           void nativeQuestion(event.item.questions).catch(error => { if (turn === active) failure.abort(error); });
           return;
+        }
+        if (event.type === "itemCompleted" && (event.item.type === "agentMessage" && event.item.phase === "final_answer"
+          || event.item.type === "unsupported" && event.item.sourceType === "restrictedAgentMessage")) {
+          turn.answering = true;
+          turn.messages.push(event.item);
         }
         if (event.type === "itemStarted" && event.item.type === "agentMessage"
           && event.item.phase === "final_answer") turn.answering = true;
@@ -416,7 +446,7 @@ export async function runMemberWorkflow(agent: AgentAdapter, files: TaskFiles, d
       });
       const turn: NonNullable<typeof active> = {
         output: new AnswerStream(text => progress.body(text)),
-        started, completion: new AbortController(), id: null, usage, pendingUsage: [],
+        started, completion: new AbortController(), messages: [], id: null, usage, pendingUsage: [],
       };
       active = turn;
       let confirmed = false;
@@ -425,7 +455,8 @@ export async function runMemberWorkflow(agent: AgentAdapter, files: TaskFiles, d
         const answer = await readAnswer(agent, db, task.id, conversationId, id, execution, turn, nativeQuestion);
         const revision = await control.finish();
         const current = db.getTask(task.id);
-        if (!current || current.inputRevision !== revision || current.status !== "RUNNING" || current.codexTurnId !== id)
+        if (!current || current.inputRevision !== revision || current.status !== "RUNNING"
+          || current.codexThreadId !== conversationId || current.codexTurnId !== id)
           throw new Error("本次输入已更新");
         if (!turn.output.matches(answer))
           db.audit("member.stream.final_replaced", task.senderId, task.id, { revision });

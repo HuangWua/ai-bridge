@@ -77,11 +77,11 @@ test("临时不可用、定义或启动来源变化仅停用相关选择，原�
   assert.equal((await inspect()).snapshot.items.some(s => s.key === key), false);
 });
 
-test("本机询问、拒绝、远程环境、重复注册、未核实资源和缺少只读声明的工具都不能挂载", async t => {
+test("显式询问、拒绝、远程环境、重复注册、未核实资源和独立服务缺少只读声明都不能挂载", async t => {
   const { inspect, servers, raw } = await fixture(t);
   const s = servers[0]!;
   const denied = async () => assert.equal((await inspect()).snapshot.items.find(i => i.source === "handbook")!.pin, null);
-  for (const mode of ["prompt", "unknown"]) {
+  for (const mode of ["deny", "unknown"]) {
     raw.mcp_servers.handbook.default_tools_approval_mode = mode;
     await denied();
   }
@@ -213,13 +213,16 @@ test("原生工具按声明和维护者选择授权，说明编辑不影响授�
   assert.equal((await row()).pin, null);
 });
 
-test("只有已选项能重新核对继承的询问，伪造草稿和显式询问不能取得无人值守授权", async t => {
+test("首次和变更授权均须逐项确认继承询问的只读工具，草稿、旧确认和显式询问不能替代", async t => {
   const { config, raw, sharing, inspect, servers } = await fixture(t);
   const key = "handbook/find_article";
   const before = structuredClone(config);
   raw.mcp_servers.handbook.default_tools_approval_mode = "prompt";
   const current = async () => (await inspect()).snapshot.items.find(row => row.key === key)!;
-  assert.equal((await current()).pin, null);
+  const first = await current();
+  assert.ok(first.pin && !first.selected && first.review?.includes("免询问"));
+  assert.equal(first.status, "需单独确认");
+  assert.deepEqual((await inspect()).policy.tools, []);
   sharing.tools[key] = "a".repeat(64);
   const reviewed = await current();
   assert.ok(reviewed.pin && !reviewed.verified && reviewed.review?.includes("免询问"));
@@ -230,10 +233,19 @@ test("只有已选项能重新核对继承的询问，伪造草稿和显式询�
   assert.equal(result.policy.tools.length, 1);
   assert.equal(result.policy.tools[0]?.serviceRead, true);
   assert.equal(validateCapabilitySelections(config, result.snapshot, before).errors.length, 1);
-  assert.equal(validateCapabilitySelections(config, result.snapshot, prior).errors.length, 0);
+  assert.equal(validateCapabilitySelections(config, result.snapshot, prior).errors.length, 1);
+  assert.equal(validateCapabilitySelections(config, result.snapshot, before, ["a".repeat(64)]).errors.length, 1);
+  assert.equal(validateCapabilitySelections(config, result.snapshot, before, [reviewed.pin]).errors.length, 0);
+  assert.equal(validateCapabilitySelections(config, result.snapshot, prior, [reviewed.pin]).errors.length, 0);
+  assert.deepEqual(validateCapabilitySelections(config, result.snapshot, structuredClone(config)), { errors: [], warnings: [] });
   Object.assign(raw.mcp_servers.handbook, { tools: { find_article: { approval_mode: "prompt" } } });
   assert.equal((await current()).pin, null);
   Object.assign(raw.mcp_servers.handbook, { tools: {} });
+  Object.assign(raw.mcp_servers.handbook, { default_tools_approval_mode: undefined, enabled: true });
+  assert.ok((await current()).review?.includes("免询问"));
+  Object.assign(raw.mcp_servers.handbook, { enabled: false });
+  assert.equal((await current()).pin, null);
+  Object.assign(raw.mcp_servers.handbook, { enabled: true });
   servers[0]!.tools.find_article!.annotations = {};
   assert.equal((await current()).pin, null);
 });
@@ -243,7 +255,7 @@ test("同一插件升级只核对变更的来源和契约，未标注只读的�
   const pluginId = "guide@local", root = path.join(dir, "plugin");
   const folder = path.join(root, "skills", "intro");
   await mkdir(folder, { recursive: true });
-  const summary = { id: pluginId, name: "guide", enabled: true, localVersion: "1", version: "1",
+  const summary = { id: pluginId, name: "guide", installed: true, enabled: true, localVersion: "1", version: "1",
     source: { type: "local" as const, path: root } };
   const plugin = { summary, marketplaceName: "local", marketplacePath: null };
   const manifest = async (other: string) => writeFile(path.join(root, ".mcp.json"),
@@ -266,17 +278,23 @@ test("同一插件升级只核对变更的来源和契约，未标注只读的�
   });
   const key = "guide/manual";
   const checked = async () => (await discover()).snapshot.items.find(i => i.key === key)!;
-  assert.equal((await checked()).pin, null);
+  const fresh = await discover();
+  assert.deepEqual(fresh.policy.tools, []);
+  assert.equal((await checked()).status, "需单独确认");
   const before = structuredClone(config);
   sharing.tools[key] = "a".repeat(64);
   const approval = await checked();
   assert.ok(approval.pin && !approval.verified && approval.review?.includes("未声明只读"));
-  for (const item of (await discover()).snapshot.items) if (item.pin) sharing[item.kind][item.key] = item.pin;
+  for (const item of (await discover()).snapshot.items) if (item.pin && !item.review) sharing[item.kind][item.key] = item.pin;
+  sharing.tools[key] = approval.pin;
   const first = await discover();
   assert.deepEqual(first.policy.tools.map(t => t.key).sort(), [key, "other/search"]);
   assert.equal(first.policy.skills.length, 1);
-  assert.equal(first.snapshot.items.find(i => i.key === "guide/extra")!.pin, null);
+  const sibling = first.snapshot.items.find(i => i.key === "guide/extra")!;
+  assert.ok(sibling.review && sibling.pin && !sibling.selected && !sibling.verified);
   assert.equal(validateCapabilitySelections(config, first.snapshot, before).errors.length, 1);
+  assert.equal(validateCapabilitySelections(config, first.snapshot, before, [sibling.pin]).errors.length, 1);
+  assert.equal(validateCapabilitySelections(config, first.snapshot, before, [approval.pin]).errors.length, 0);
   summary.version = summary.localVersion = "2";
   skill.description = "revised";
   await writeFile(skill.path, "second edition");
@@ -294,6 +312,9 @@ test("同一插件升级只核对变更的来源和契约，未标注只读的�
   const replaced = await discover();
   assert.deepEqual(replaced.policy.tools.map(t => t.key), ["other/search"]);
   assert.equal(replaced.policy.skills.length, 1);
-  guide.tools.manual!.annotations = { readOnlyHint: false };
-  assert.equal((await checked()).pin, null);
+  for (const hints of [{ readOnlyHint: false }, { destructiveHint: true }, { readOnlyHint: true },
+    { openWorldHint: true }, { readOnlyHint: true, destructiveHint: true }]) {
+    guide.tools.manual!.annotations = hints;
+    assert.equal((await checked()).pin, null);
+  }
 });

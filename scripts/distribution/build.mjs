@@ -1,7 +1,7 @@
 // Build against a clean release checkout after npm ci, npm run build and
 // node scripts/build-control-app.mjs --config "$PWD/.build/isolated/config.json".
 // Arguments: source checkout, extracted official Node arm64 directory, empty output directory,
-// directory containing the official 4.2.6, 4.2.8 and 4.2.9 DMGs (build-time only).
+// directory containing the original official DMGs listed below (build-time only).
 import {execFileSync as exec} from "node:child_process";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
@@ -10,7 +10,7 @@ import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 const [src,official,out,priorReleases]=process.argv.slice(2).map(v=>path.resolve(v));
 const here=import.meta.dirname;
-assert(priorReleases, "请指定存放已发布的 4.2.6、4.2.8 和 4.2.9 安装包的目录");
+assert(priorReleases, "请指定存放已发布的 4.2.6、4.2.8、4.2.9 和 4.2.10 原版安装包的目录");
 const {version}=JSON.parse(fs.readFileSync(path.join(src,"package.json"),"utf8"));
 assert.match(version,/^\d+\.\d+\.\d+$/u);
 const label="AI Bridge "+version;
@@ -57,6 +57,8 @@ for (const [previous, expected] of [
   ["4.2.6", "51d2c73c5f07c4e52b88467d2e309b213c50cb234d98f119ae5964aa096210ba"],
   ["4.2.8", "66b220bf9724f7039661a230ae499dca6aea157e19b8bb4f199067df3e269076"],
   ["4.2.9", "f6e6fd2b90e9bfd46d2ed5fdc12b77bf6513fddb679038035865e7c0564a4ad7"],
+  // Both 4.2.10 installers deployed the same service. Use the original release for repair.
+  ["4.2.10", "3b8e89c6bd38fa9e740d8eb4d71be1a7e447790ad0419be6cd8004c8dae02b06"],
 ]) {
   const media=path.join(priorReleases, `AI-Bridge-${previous}-macOS-arm64.dmg`);
   assert.equal(createHash("sha256").update(fs.readFileSync(media)).digest("hex"),expected);

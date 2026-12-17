@@ -21,7 +21,7 @@ import { durableTarget } from "../channels/target.js";
 import { diagnosticError } from "../diagnostics/error.js";
 import { concurrentUserLimit, type BridgeConfig } from "../config/schema.js";
 import { requireAccepted } from "../delivery/channel-send.js";
-import { MemberDelivery } from "../delivery/member.js";
+import { FILE_SAVE_FAILED, memberBodyReceipt, MemberDelivery } from "../delivery/member.js";
 import { ownedMemberTask } from "../delivery/target.js";
 import type { MaintenanceAdmissionGate } from "../runtime/maintenance.js";
 import { attachmentCommand, parseCommand } from "../domain/commands.js";
@@ -58,6 +58,7 @@ interface MemberOptions {
 }
 
 const now = () => new Date().toISOString();
+const answerPhase = (saveFailed: boolean) => saveFailed ? "已生成答复，有文件未能保存" : "已完成";
 
 interface Job {
   senderId: string;
@@ -144,7 +145,7 @@ export class MemberSupport {
     if (task.status === "NEEDS_RECONCILIATION") return task.phase + "。请联系维护者核对，暂时不会重复执行。";
     if (task.status === "SUCCEEDED") {
       return deliverySummary(task.phase, task.deliveryStatus, this.db.listArtifacts(task.id).map(file =>
-        ({ name: path.basename(file.safePath), status: file.deliveryStatus })));
+        ({ name: path.basename(file.safePath), status: file.deliveryStatus })), memberBodyReceipt(this.db, task) === "ACKED");
     }
     const job = this.running.get(task.id);
     const confirmed = job?.revision === task.inputRevision ? job?.confirmed : undefined;
@@ -228,7 +229,7 @@ export class MemberSupport {
       const full = this.db.listArtifacts(task.id).find(f => path.basename(f.safePath) === "result.md");
       if (full?.deliveryStatus === "UNCERTAIN")
         return notify("企微还没确认正文文件是否发出。若没收到，回复“没收到，重发 result.md”。");
-      if (!full && conversationResult(task.resultText, 0).resultNeedsFile)
+      if (!full && task.errorText !== FILE_SAVE_FAILED && conversationResult(task.resultText, 0).resultNeedsFile)
         return notify("正文文件已不可用，请重新提问。");
       return this.delivery.send(task, target, full ? [full] : [], sha256(key), undefined, full ? "all" : "text");
     }
@@ -695,7 +696,7 @@ export class MemberSupport {
 
   // Probe only our recorded child. A recycled PID or denied probe keeps the
   // queue paused. Without an identifiable child, maintenance must verify exit
-  // offline and close that task as FAILED before restarting the service.
+  // offline and reconcile that task before restarting the service.
   private reconcileStops(): void {
     for (const [id, pid] of this.unconfirmedStops) {
       if (pid === null || this.running.has(id)) continue;
@@ -703,8 +704,11 @@ export class MemberSupport {
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
       try {
         this.db.transaction(() => {
-          if (this.db.getTask(id)?.status !== "NEEDS_RECONCILIATION") return;
-          this.db.updateTask(id, { status: "FAILED", phase: "引擎已退出，未自动重试，请重新提问" });
+          const task = this.db.getTask(id);
+          if (task?.status !== "NEEDS_RECONCILIATION") return;
+          this.db.updateTask(id, task.resultText
+            ? { status: "SUCCEEDED", phase: answerPhase(task.errorText === FILE_SAVE_FAILED) }
+            : { status: "FAILED", phase: "引擎已退出，未自动重试，请重新提问" });
           this.db.audit("member.engine.exit_confirmed", null, id, {});
         });
       } catch {
@@ -787,12 +791,12 @@ export class MemberSupport {
     const signal = AbortSignal.any([cancel, AbortSignal.timeout(Math.max(1, remaining))]);
     let agent: AgentAdapter | undefined;
     let answer: string | undefined;
-    const answerPhase = "已完成";
     let preflightMessage: string | undefined;
     let failureHint: string | undefined;
     let policyMismatch = false;
     let restoreFailed = false;
     const files: ArtifactRecord[] = [];
+    let saveFailed = false;
     let stopped = true;
     try {
       signal.throwIfAborted();
@@ -817,12 +821,13 @@ export class MemberSupport {
         tabular: canRead && available.some(f => f.kind === "csv" || f.kind === "xlsx" || f.kind === "text" && /\.tsv$/iu.test(f.originalName)),
         media: canRead && available.some(f => f.kind === "image" || f.kind === "pdf"),
       });
+      const currentInput = () => {
+        const current = this.db.getTask(task.id);
+        return !cancel.aborted && !job.changing && current?.inputRevision === job.revision && current.status === "RUNNING";
+      };
       const run: MemberRun = {
         sessionId: session.id, attachmentsOnly, skills, tools, signal,
-        current: () => {
-          const current = this.db.getTask(task.id);
-          return !signal.aborted && !job.changing && current?.inputRevision === job.revision && current.status === "RUNNING";
-        },
+        current: () => !signal.aborted && currentInput(),
         verified: ({ tools, skills }) => this.db.audit("member.thread.verified", task.senderId, task.id, { tools, skills, revision: job.revision }),
         charge: bytes => {
           if (this.conversation.used(task.id, "intermediate") + Math.max(1, bytes) > 1024 * 1024) return false;
@@ -857,25 +862,33 @@ export class MemberSupport {
         }, progress, async (result, recovered) => {
           const reviewed = fileWork.reviewed();
           if (!run.current()) throw new Error("本次输入已更新");
+          // A verified answer survives a local file error. Only the artifacts
+          // committed by ArtifactService may be sent or collected later.
+          const save = async (write: () => Promise<ArtifactRecord[]>) => {
+            progress.writing(this.db.updateTask(task.id, { phase: "正在生成文件" }));
+            try { files.push(...await write()); }
+            catch (error) {
+              if (!currentInput()) throw error;
+              saveFailed = true;
+              this.logger.warn({ event: "member.file.save_failed", taskId: task.id, revision: job.revision,
+                fingerprint: diagnosticError(error).fingerprint }, "Verified answer retained after file save failure");
+            }
+          };
           if (reviewed.length) {
             if (!create) throw new Error("未开放文件交付");
-            progress.writing(this.db.updateTask(task.id, { phase: "正在生成文件" }));
-            files.push(...await this.artifacts.writeReviewed(task.id, reviewed, signal, job.revision));
+            await save(() => this.artifacts.writeReviewed(task.id, reviewed, signal, job.revision));
           }
           const text = [recovered ? "原线程已丢失，未保留此前上下文。" : null, result,
             fileWork.unregistered ? "本轮没有登记通过核验的成品，未发送文件。" : null,
             this.conversation.previousFiles(task.id, job.revision)].filter(Boolean).join("\n\n");
-          const completed = { ...task, inputRevision: job.revision, status: "SUCCEEDED" as const, phase: answerPhase };
+          const completed = { ...task, inputRevision: job.revision, status: "SUCCEEDED" as const, phase: answerPhase(saveFailed) };
           const presentation = conversationResult(text, files.length, {
             allowFile: create, inlineMaxBytes: this.config.wecom.inlineMaxBytes,
           });
           if (presentation.resultNeedsFile) {
-            signal.throwIfAborted();
-            progress.writing(this.db.updateTask(task.id, { phase: "正在生成文件" }));
-            files.push(await this.artifacts.writeResult(completed, text, signal));
+            await save(async () => [await this.artifacts.writeResult(completed, text, signal)]);
           }
-          signal.throwIfAborted();
-          if (!run.current()) throw new Error("本次输入已更新");
+          if (!currentInput()) throw new Error("本次输入已更新");
           answer = create ? text : presentation.payload;
         }, {
           start: (threadId, turnId, canSteer) => {
@@ -947,24 +960,27 @@ export class MemberSupport {
         return;
       }
     }
-    const success = stopped && !!answer && !cancel.aborted && latest.inputRevision === job.revision;
-    const last = success ? null : this.db.getTask(task.id);
-    const phase = !stopped ? "执行状态待核对" : cancel.aborted ? "已取消" : success ? answerPhase
+    // An unconfirmed exit still holds the global slot. It does not invalidate
+    // a verified answer for the exact, unchanged input.
+    const success = !!answer && !cancel.aborted && !job.verify && !job.repeat && !job.attachmentFailure
+      && latest.status === "RUNNING" && latest.inputRevision === job.revision;
+    const phase = !stopped ? (success ? "答复已生成，正在核对引擎退出状态" : "执行状态待核对")
+      : cancel.aborted ? "已取消" : success ? answerPhase(saveFailed)
       : signal.aborted ? "回复超时"
-      : last?.phase === "正在接收补充附件" ? "补充附件接收失败，本次分析已停止。请检查文件，重新提问并附上所需文件。"
+      : latest.phase === "正在接收补充附件" ? "补充附件接收失败，本次分析已停止。请检查文件，重新提问并附上所需文件。"
       : policyMismatch ? "暂时无法确认可用的资料范围，请稍后再试。"
       : restoreFailed ? "暂时无法恢复原会话，请稍后再试。"
-      : last?.phase === "正在生成文件" ? "文件生成失败，未发送文件。请简化内容或改用其他格式重试。"
-      : last?.phase === "正在解析附件" ? "附件解析失败，请检查文件后重新发送。Excel 请用未加密的 .xlsx 或 .csv。"
+      : latest.phase === "正在生成文件" ? "文件生成失败，未发送文件。请简化内容或改用其他格式重试。"
       : preflightMessage ? preflightMessage
+      : latest.phase === "正在解析附件" ? "附件解析失败，请检查文件后重新发送。Excel 请用未加密的 .xlsx 或 .csv。"
       : failureHint ?? "这次没能拿到完整回复，请稍后再试。";
-    const resultText = success ? answer! : null;
-    const finished = stopped
-      ? this.db.updateTask(task.id, { status: cancel.aborted ? "CANCELLED" : success ? "SUCCEEDED" : "FAILED", finishedAt: now(), resultText, phase })
-      : this.db.transaction(() => {
-        this.db.audit("member.engine.stop_unconfirmed", null, task.id, { pid: this.unconfirmedStops.get(task.id) });
-        return this.db.updateTask(task.id, { status: "NEEDS_RECONCILIATION", finishedAt: now(), resultText: null, phase });
+    const finished = this.db.transaction(() => {
+      if (!stopped) this.db.audit("member.engine.stop_unconfirmed", null, task.id, { pid: this.unconfirmedStops.get(task.id) });
+      return this.db.updateTask(task.id, {
+        status: !stopped ? "NEEDS_RECONCILIATION" : cancel.aborted ? "CANCELLED" : success ? "SUCCEEDED" : "FAILED",
+        finishedAt: now(), resultText: success ? answer! : null, phase, errorText: success && saveFailed ? FILE_SAVE_FAILED : null,
       });
+    });
     // The agent has stopped. Keep tracking the send for shutdown, but let
     // another member start without waiting for a file upload or its receipt.
     if (stopped) {

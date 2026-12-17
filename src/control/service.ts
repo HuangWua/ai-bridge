@@ -26,8 +26,9 @@ import {
 export interface ConfigOperations {
   snapshot(): Promise<{ config: BridgeConfig; digest: string }>;
   inventoryConfig(draft: unknown, expectedRevision: number, expectedDigest: string): Promise<BridgeConfig>;
-  preview(draft: unknown, expectedRevision: number, expectedDigest: string): Promise<ConfigPreview>;
-  apply(draft: unknown, expectedRevision: number, expectedDigest: string, confirmedChangeDigest?: string): Promise<ConfigApplyResult>;
+  preview(draft: unknown, expectedRevision: number, expectedDigest: string, reviewedToolPins?: readonly string[]): Promise<ConfigPreview>;
+  apply(draft: unknown, expectedRevision: number, expectedDigest: string, confirmedChangeDigest?: string,
+    reviewedToolPins?: readonly string[]): Promise<ConfigApplyResult>;
   history(): Promise<ConfigHistoryEntry[]>;
   rollback(targetRevision: number, expectedRevision: number, expectedDigest: string): Promise<ConfigApplyResult>;
 }
@@ -133,13 +134,14 @@ export class BridgeControlService {
         return inventory;
       }
       case "preview":
-        return this.config.preview(request.draft, request.expectedRevision, request.expectedDigest);
+        return this.config.preview(request.draft, request.expectedRevision, request.expectedDigest, request.reviewedToolPins);
       case "apply":
         return this.config.apply(
           request.draft,
           request.expectedRevision,
           request.expectedDigest,
           request.confirmedChangeDigest,
+          request.reviewedToolPins,
         );
       case "history":
         return this.config.history();
