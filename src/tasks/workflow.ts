@@ -6,15 +6,22 @@ export class TaskPreflightError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
-const explicitSkillRequest = /(?:^(?:\/run\s+)?(?:请\s*)?(?:使用|调用)\s*(\$)|(?:^|[\s（(]|使用\s*|调用\s*)[/$])([a-zA-Z_][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)?)(?=$|[\s，。,:：;；）)])/gu;
+const explicitSkillRequest = /(?:^(?:\/run\s+)?(?:请\s*)?(?:使用|调用)\s*(\$)|(?:^|[\s（(]|使用\s*|调用\s*)[/$])/gu;
+const skillBoundary = /^(?:$|[\s，。,：;；）)]|:(?![\p{L}\p{N}_.-]))/u;
 
 /** Resolve only explicit invocation of a discovered or configured identity. Never infer permissions. */
 export function namedSkills(prompt: string, skills: AgentSkill[]) {
-  const names = new Set(skills.map(skill => skill.name));
+  const names = skills.map(skill => skill.name).sort((a, b) => b.length - a.length);
   const explicit = new Set<string>();
   for (const match of prompt.matchAll(explicitSkillRequest)) {
-    const [, required, name] = match;
-    if (name && (required || names.has(name))) explicit.add(name);
+    const rest = prompt.slice(match.index + match[0].length);
+    // Try the complete native name first, including spaces and parentheses.
+    const name = names.find(n => rest.startsWith(n) && skillBoundary.test(rest.slice(n.length)));
+    if (name) explicit.add(name);
+    else if (match[1]) {
+      const unknown = /^[\p{L}_][\p{L}\p{M}\p{N}_.:()（）-]*/u.exec(rest)?.[0];
+      if (unknown && skillBoundary.test(rest.slice(unknown.length))) explicit.add(unknown);
+    }
   }
   return [...explicit];
 }

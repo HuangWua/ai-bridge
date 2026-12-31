@@ -369,6 +369,12 @@ struct CapabilityInventory: Codable, Sendable {
     let sourceDigest: String
     let items: [SharingItem]
     let warnings: [String]
+    var notes: [String]? = nil
+    struct RootIssue: Codable, Sendable {
+        let index: Int
+        let reason: String
+    }
+    var rootIssues: [RootIssue]? = nil
 
     // Only reflect the user's draft. Applying it still requires a fresh service check.
     func missingDependencies(in draft: JSONValue?) -> [String: [String]] {
@@ -698,6 +704,21 @@ struct PrivateChatSummary: Codable, Sendable {
         let cliVersion: String?
         let textReceipt, delivery: String?
         let files: [SentFile]
+
+        var firstChatGuidance: String {
+            switch status {
+            case "RECEIVED", "QUEUED", "PREPARING", "RUNNING":
+                return "已收到第一条私聊，正在处理。请在企微等待回复，无需重复发送。"
+            case "WAITING_INPUT":
+                return "机器人需要补充信息。请在原私聊中查看追问并继续回复。"
+            case "SUCCEEDED" where textReceipt == "ACKED" && delivery == "DELIVERED":
+                return "企微已确认发送第一条答复。请在原私聊核对实际回复，再追问一句。"
+            case "SUCCEEDED":
+                return "已生成答复。\(receiptSummary)。请核对企微和会话记录，避免重复发送。"
+            default:
+                return "首条私聊尚未确认完成，请在会话记录中查看处理结果和发送回执。"
+            }
+        }
 
         var receiptSummary: String {
             if status == "FAILED" {

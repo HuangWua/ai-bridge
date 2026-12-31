@@ -685,12 +685,14 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     await this.request("turn/interrupt", { threadId, turnId });
   }
 
-  async listSkills(cwd: string) {
+  async listSkills(cwd: string, reportInvalid?: (count: number) => void) {
     const response = await this.request<SkillsListResponse>("skills/list", { cwds: [cwd], forceReload: true });
     const entry = response.data.find((candidate) => candidate.cwd === cwd) ?? (this.memberToolIsolation ? undefined : response.data[0]);
     if (!entry) throw new Error(`Codex returned no skill inventory for ${cwd}`);
     if (entry.errors.length > 0 && this.memberToolIsolation) throw new Error("普通用户技能清单不完整");
     if (entry.errors.length > 0) {
+      // Only the count may leave discovery. Errors can contain local paths or file contents.
+      reportInvalid?.(entry.errors.length);
       this.logger.warn({ event: "codex.skills.partial_inventory", errorCount: entry.errors.length }, "Some Codex Skills could not be discovered; using the available entries");
     }
     return entry.skills;
@@ -755,12 +757,13 @@ export class CodexAppServerClient extends EventEmitter implements CodexAdapter {
     }));
   }
 
-  async listInstalledPlugins(cwds: string[]): Promise<InstalledPluginEntry[]> {
+  async listInstalledPlugins(cwds: string[], reportInvalid?: (count: number) => void): Promise<InstalledPluginEntry[]> {
     const response = await this.request<PluginInstalledResponse>("plugin/installed", {
       cwds,
       installSuggestionPluginNames: [],
     });
     const plugins: InstalledPluginEntry[] = [];
+    if (response.marketplaceLoadErrors?.length) reportInvalid?.(response.marketplaceLoadErrors.length);
     for (const marketplace of response.marketplaces) {
       for (const plugin of marketplace.plugins) {
         if (plugin.installed) plugins.push({

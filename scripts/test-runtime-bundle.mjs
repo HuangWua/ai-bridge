@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { assertReleaseOutput, previousControllers } from "./distribution/release-inputs.mjs";
 import {
   activateRuntimeBundle,
   discardStagingBundle,
@@ -15,6 +17,51 @@ import {
   runtimeLayout,
   stageRuntimeBundle,
 } from "./runtime-bundle.mjs";
+
+test("分发包只配对目标之前的原版控制台，新版包括 4.2.12", () => {
+  const old = previousControllers("4.2.12").map(([version]) => version);
+  assert.deepEqual(old, ["4.2.6", "4.2.8", "4.2.9", "4.2.10"]);
+  const next = previousControllers("4.2.13");
+  assert.deepEqual(next.map(([version]) => version), [...old, "4.2.12"]);
+  assert.ok(next.every(([, digest]) => /^[a-f0-9]{64}$/u.test(digest)));
+});
+
+test("DMG 构建拒绝没有对应源码的旧 JS、映射文件、声明和链接", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "release-output-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "dist"));
+  await mkdir(path.join(root, "src"));
+  await writeFile(path.join(root, "src/index.ts"), "");
+  await writeFile(path.join(root, "dist/index.js"), "");
+  assert.doesNotThrow(() => assertReleaseOutput(root));
+  for (const name of ["old.js", "old.js.map", "old.d.ts", "draft.txt"]) {
+    const stray = path.join(root, "dist", name);
+    await writeFile(stray, "");
+    assert.throws(() => assertReleaseOutput(root), /没有对应源码/u);
+    await rm(stray);
+  }
+  await symlink("index.js", path.join(root, "dist/linked.js"));
+  assert.throws(() => assertReleaseOutput(root), /非普通文件/u);
+});
+
+test("编译后的目录探测程序能隔离缺失目录，空白账号缺少文件组件也能继续", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "bridge-install-components-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const data = execFileSync(process.execPath, ["--input-type=module", "-e", [
+    'import { checkReadOnlyRoots } from "./dist/config/shared-directories.js";',
+    'import { inspectFileEnvironment } from "./dist/compute/file-environment.js";',
+    'import { realpath, mkdir } from "node:fs/promises";',
+    'const root = await realpath(process.env.HOME) + "/Team";',
+    'await mkdir(root);',
+    'const result = await checkReadOnlyRoots([root + "/missing", root]);',
+    'console.log(JSON.stringify([result.issues, result.available.length, await inspectFileEnvironment()]));',
+  ].join("\n")], { env: { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin" }, timeout: 15_000, encoding: "utf8" });
+  const [issues, count, files] = JSON.parse(data);
+  assert.deepEqual(issues, [{ index: 0, reason: "目录离线" }]);
+  assert.equal(count, 1);
+  assert.deepEqual(files.missing, ["Codex Python", "LibreOffice"]);
+  assert.ok(files.available.includes("基础 Excel 和文档生成"));
+});
 
 test("the built service includes the fixed Python file helper byte for byte", async () => {
   const helper = "compute/file-tools.py";

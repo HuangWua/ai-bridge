@@ -20,7 +20,7 @@ enum ConsolePage: String, CaseIterable, Identifiable {
     }
 }
 
-private enum SettingsPane: String, CaseIterable {
+enum SettingsPane: String, CaseIterable {
     case service = "企微与服务"
     case messages = "对话与交付"
     case changes = "变更与回滚"
@@ -35,16 +35,15 @@ struct ConsoleRootView: View {
     @State private var page: ConsolePage
     @State private var settings: SettingsPane = .service
     @State private var messageTab: MessageDesignTab = .content
-    @State private var sharing = SharingNavigation()
+    @State private var sharing: SharingNavigation
 
     init(store: @autoclosure @escaping () -> BridgeStore, initialPage: ConsolePage = .overview,
-         initialMessageTab: MessageDesignTab? = nil) {
+         initialMessageTab: MessageDesignTab? = nil, initialSharingPage: SharingPage = .tools, initialSettings: SettingsPane = .service) {
         _store = StateObject(wrappedValue: store())
         _page = State(initialValue: initialPage)
-        if let initialMessageTab {
-            _settings = State(initialValue: .messages)
-            _messageTab = State(initialValue: initialMessageTab)
-        }
+        _sharing = State(initialValue: SharingNavigation(page: initialSharingPage))
+        _settings = State(initialValue: initialMessageTab == nil ? initialSettings : .messages)
+        if let initialMessageTab { _messageTab = State(initialValue: initialMessageTab) }
     }
 
     private func navigateSettings(_ selection: SettingsPane) {
@@ -165,7 +164,7 @@ struct ConsoleRootView: View {
                     case .overview:
                         BridgeDashboard(store: store, openSessions: { page = .contexts },
                                         openModels: openModels, openAccess: { page = .capabilities },
-                                        openService: { navigateSettings(.service) })
+                                        openService: { navigateSettings(.service) }, openChanges: { navigateSettings(.changes) })
                     case .engines: EnginePreferencesView(store: store)
                     case .capabilities: SharingView(store: store, navigation: $sharing) { navigateSettings(.changes) }
                     case .contexts: SessionContextsView(store: store)
@@ -1358,6 +1357,15 @@ private struct ReleaseChecksView: View {
                         .buttonStyle(.borderedProminent).tint(AppPalette.blue)
                 }
                 InlineNotice(icon: "info.circle", text: "完整检查会启动 Codex App Server 并创建临时只读线程，但不会启动模型回合，也不会连接企微发送消息。", tone: .blue)
+                SectionCard(title: "本机文件环境", subtitle: "单独检查只在本机运行，不连接企微或启动模型。缺少高级组件仍可使用基础功能。", accent: AppPalette.blue) {
+                    if let report = store.fileEnvironment {
+                        FileEnvironmentView(report: report)
+                    }
+                    Button { Task { await store.checkFileEnvironment() } } label: {
+                        Label(store.fileEnvironment == nil ? "检查文件环境" : "重新检查文件环境", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .disabled(store.isBusy)
+                }
                 SectionCard(title: "检查结果", subtitle: "必须项全部通过后才达到可部署条件", accent: AppPalette.teal) {
                     if store.doctorChecks.isEmpty {
                         Text("尚未运行检查。构建阶段仍会执行离线测试与原生 App 编译验证。")

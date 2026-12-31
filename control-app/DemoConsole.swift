@@ -61,7 +61,7 @@ struct PreviewClient: ControlRequesting {
             "marmot-ops/marmot_module_list": .string(String(repeating: "c", count: 64))] : [:]
         let skills: [String: JSONValue] = selected ? ["user/report": .string(digest)] : [:]
         result.setValue(.object([
-            "enabled": .bool(true), "model": .string("gpt-preview"), "reasoningEffort": .string("medium"),
+            "enabled": .bool(scenario != .empty), "model": .string("gpt-preview"), "reasoningEffort": .string("medium"),
             "sharing": .object(["tools": .object(tools), "skills": .object(skills), "skillRoot": .null, "readOnlyRoots": .array([]),
                                  "readAttachments": .bool(true), "createFiles": .bool(true), "publicSearch": .bool(false)])
         ]), at: ["members"])
@@ -73,6 +73,15 @@ struct PreviewClient: ControlRequesting {
         case "snapshot":
             return try json(ControlSnapshot(maintenanceSnapshot: .init(idle: false, blockers: ["离线预览"]), config: config(), digest: digest, service: service, contexts: nil, canApply: false))
         case "history": return .array([])
+        case "inputBatchDiagnostics":
+            return try json(InputBatchDiagnosticsSnapshot(capturedAt: stamp(0), summary: .init(open: 0,
+                waitingMedia: 0, sealed: 0, failedLast24Hours: 0, interruptedLast24Hours: 0, healthIssues: 0),
+                healthy: true, issueCounts: .init(openOverdue: 0, mediaOverdue: 0, sealedStale: 0,
+                    taskLinkMissing: 0, taskLinkDuplicate: 0, taskStatusMismatch: 0, inboundMultiBatch: 0), entries: []))
+        case "fileEnvironment":
+            return try json(FileEnvironment(available: ["基础问答", "基础 Excel 和文档生成", "图表绘制"],
+                                            limited: ["Office 文档预览"], missing: ["LibreOffice"],
+                                            advice: "可先使用基础功能。请用同一 Mac 账号准备好 Codex 的文件组件后重试。"))
         case "service" where request.value(at: ["action"])?.stringValue == "status": return try json(service)
         case "privateChatOwners":
             return .object(["U-01": .string("林晓"), "U-02": .string("陈晨"), "U-04": .string("林晓"),
@@ -106,12 +115,18 @@ struct PreviewClient: ControlRequesting {
                 row(.tools, "choerodon/get_status_scheme", "unavailable", "本机要求逐次询问"),
                 row(.tools, "choerodon/add_comment", "unavailable", "包含写入操作"),
                 row(.tools, "operations/search_current_version_of_a_long_resource_and_list_dependencies", "unavailable", "未核实来源"),
-                row(.skills, "user/report", "native", "原生"), row(.skills, "repo/review", "explicit", "仅点名"),
+                row(.skills, "user/report", "native", "原生"), row(.skills, "repo/团队手册（查询）", "explicit", "仅点名"),
                 row(.skills, "team@local/team:lookup", "native", "缺少可用依赖", ["operations"]),
                 row(.skills, "repo/admin", "unavailable", "未核实技能来源或完整内容"),
             ]
+            let roots = draft?.value(at: ["members", "sharing", "readOnlyRoots"])?.arrayValue ?? []
+            let issues = roots.enumerated().compactMap { index, value -> CapabilityInventory.RootIssue? in
+                let reason = ["/Example/Offline": "目录离线", "/Example/NAS": "连接超时"][value.stringValue ?? ""]
+                return reason.map { .init(index: index, reason: $0) }
+            }
             return try json(CapabilityInventory(capturedAt: stamp(0), sourceRevision: 1, sourceDigest: digest, items: rows,
-                                                warnings: scenario == .offline ? ["部分来源离线，仍可撤销共享。"] : []))
+                                                warnings: scenario == .offline ? ["部分来源离线，仍可撤销共享。"] : [],
+                                                rootIssues: issues))
         case "memberAccess":
             if scenario == .offline { throw ControlClientError.operationFailed("离线样例暂时无法核对线程。") }
             return .object(["checkedAt": .string(stamp(0)), "unavailable": .array(scenario == .empty ? [] : [.string("marmot-ops/marmot_module_list")]), "skills": .array(scenario == .empty ? [] : [.string("user/report")]),
@@ -201,7 +216,7 @@ struct PreviewClient: ControlRequesting {
             running: ready, ready: ready, pid: nil, startedAt: ready ? stamp(-4200) : nil, readyAt: ready ? stamp(-4197) : nil,
             runtimeVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, configRevision: 1,
             defaultModel: "gpt-preview", defaultReasoningEffort: "medium", wecomEnabled: true, proactiveSend: false,
-            members: .init(enabled: true, users: tasks.total > 0 ? 9 : 0, total: tasks.total, active: tasks.active, queued: tasks.queued,
+            members: .init(enabled: scenario != .empty, users: tasks.total > 0 ? 9 : 0, total: tasks.total, active: tasks.active, queued: tasks.queued,
                            maxConcurrentUsers: ready ? 3 : nil),
             tasks: .init(totalTasks: tasks.total, queuedTasks: tasks.queued, activeTasks: tasks.active,
                          pendingOutbox: 0, waitingInput: tasks.waiting),

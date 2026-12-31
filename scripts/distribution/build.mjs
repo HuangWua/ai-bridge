@@ -8,12 +8,18 @@ import {pathToFileURL} from "node:url";
 import fs from "node:fs";
 import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
+import {assertReleaseOutput, includeController, previousControllers} from "./release-inputs.mjs";
 const [src,official,out,priorReleases]=process.argv.slice(2).map(v=>path.resolve(v));
 const here=import.meta.dirname;
-assert(priorReleases, "请指定存放已发布的 4.2.6、4.2.8、4.2.9 和 4.2.10 原版安装包的目录");
+assert(priorReleases, "请指定存放历史原版安装包的目录");
+assert.equal(fs.realpathSync(src),fs.realpathSync(path.join(here,"../..")), "请使用候选源码自身的打包脚本");
+assertReleaseOutput(src);
 const {version}=JSON.parse(fs.readFileSync(path.join(src,"package.json"),"utf8"));
 assert.match(version,/^\d+\.\d+\.\d+$/u);
 const label="AI Bridge "+version;
+const controllers=previousControllers(version);
+for(const [previous] of controllers)
+  assert(fs.existsSync(path.join(priorReleases,`AI-Bridge-${previous}-macOS-arm64.dmg`)), "缺少原版安装包 " + previous);
 const {stageRuntimeBundle}=await import(pathToFileURL(path.join(src,"scripts/runtime-bundle.mjs")));
 const {verifyBuild,verifySignature}=await import(pathToFileURL(path.join(src,"scripts/control-app-bundle.mjs")));
 const template=path.join(src,".build/control-app/AI Bridge.app");
@@ -51,44 +57,8 @@ const swift=(files,dest)=>{
  exec("/usr/bin/xcrun",["swiftc","-target","arm64-apple-macosx14.0","-parse-as-library","-O","-framework","SwiftUI","-framework","AppKit",...files,"-o",dest],{stdio:"inherit"});
 };
 swift(fs.readdirSync(path.join(src,"control-app")).filter(n=>n.endsWith(".swift")).sort().map(n=>path.join(src,"control-app",n)),path.join(ctl,"MacOS/BridgeControlApp"));
-// Extract only the matching controller from each published DMG. Do not package
-// any earlier service or execute the old installer. The mounted media are read-only.
-for (const [previous, expected] of [
-  ["4.2.6", "51d2c73c5f07c4e52b88467d2e309b213c50cb234d98f119ae5964aa096210ba"],
-  ["4.2.8", "66b220bf9724f7039661a230ae499dca6aea157e19b8bb4f199067df3e269076"],
-  ["4.2.9", "f6e6fd2b90e9bfd46d2ed5fdc12b77bf6513fddb679038035865e7c0564a4ad7"],
-  // Both 4.2.10 installers deployed the same service. Use the original release for repair.
-  ["4.2.10", "3b8e89c6bd38fa9e740d8eb4d71be1a7e447790ad0419be6cd8004c8dae02b06"],
-]) {
-  const media=path.join(priorReleases, `AI-Bridge-${previous}-macOS-arm64.dmg`);
-  assert.equal(createHash("sha256").update(fs.readFileSync(media)).digest("hex"),expected);
-  const mount=fs.mkdtempSync(path.join(out,"prior-"));
-  exec("/usr/bin/hdiutil",["attach","-readonly","-nobrowse","-noautoopen","-mountpoint",mount,media]);
-  try {
-    const installer=path.join(mount,"安装 AI Bridge.app");
-    await verifySignature(installer);
-    exec("/usr/bin/cmp",["-s",node,path.join(installer,"Contents/Helpers/node")]);
-    const destination=path.join(candidate,"controllers",previous);
-    fs.mkdirSync(destination,{recursive:true});
-    exec("/usr/bin/tar",["-xzf",path.join(installer,"Contents/Resources/Bridge.tar.gz"),"-C",destination,
-      "./AI Bridge.app","./controller.json","./ConsoleRead.mjs","./digest"]);
-    const prior=JSON.parse(fs.readFileSync(path.join(destination,"controller.json"),"utf8"));
-    assert.equal(prior.CFBundleShortVersionString,previous);
-    assert.match(fs.readFileSync(path.join(destination,"digest"),"utf8"),/^[0-9a-f]{64}$/u);
-    // tar stores identical read-only resources once. Never link executables or
-    // Info.plist files: every controller is signed separately on the user's Mac.
-    for (const file of ["ConsoleRead.mjs", "AI Bridge.app/Contents/Resources/AppIcon.icns",
-      "AI Bridge.app/Contents/Resources/ConversationSamples.json"]) {
-      const original=path.join(candidate,file), duplicate=path.join(destination,file);
-      if (fs.readFileSync(original).equals(fs.readFileSync(duplicate))) {
-        fs.unlinkSync(duplicate);
-        fs.linkSync(original,duplicate);
-      }
-    }
-  } finally {
-    exec("/usr/bin/hdiutil",["detach",mount]);
-    fs.rmdirSync(mount);
-  }
+for (const [previous, expected] of controllers) {
+  await includeController({ previous, expected, priorReleases, out, node, candidate });
 }
 const tar=path.join(resources,"Bridge.tar.gz");
 // Write the current App and reader before controllers/. Future builds must
@@ -97,8 +67,9 @@ const entries=fs.readdirSync(candidate).sort().map(file=>"./"+file);
 exec("/usr/bin/tar",["-czf",tar,"-C",candidate,...entries],{env:{...process.env,COPYFILE_DISABLE:"1"}});
 const check=fs.mkdtempSync(path.join(out,"extract-"));
 try {
-  exec("/usr/bin/tar",["-xzf",tar,"-C",check,"./AI Bridge.app","./controller.json","./ConsoleRead.mjs","./digest"]);
-  for (const file of ["AI Bridge.app/Contents/Resources/AppIcon.icns","AI Bridge.app/Contents/Resources/ConversationSamples.json","ConsoleRead.mjs"]) {
+  const checks=["dist/config/directory-probe.js","dist/config/shared-directories.js","dist/compute/file-environment.js"];
+  exec("/usr/bin/tar",["-xzf",tar,"-C",check,"./AI Bridge.app","./controller.json","./ConsoleRead.mjs","./digest",...checks.map(f=>"./"+f)]);
+  for (const file of ["AI Bridge.app/Contents/Resources/AppIcon.icns","AI Bridge.app/Contents/Resources/ConversationSamples.json","ConsoleRead.mjs",...checks]) {
     assert(fs.readFileSync(path.join(check,file)).equals(fs.readFileSync(path.join(candidate,file))));
   }
 } finally { fs.rmSync(check,{recursive:true}); }
@@ -106,8 +77,10 @@ copy(node,path.join(app,"Helpers/node"));
 copy(path.join(official,"LICENSE"),path.join(resources,"Node-LICENSE.txt"));
 const pkg=JSON.parse(fs.readFileSync(path.join(candidate,"package-lock.json")));
 fs.writeFileSync(path.join(resources,"Dependencies.txt"),Object.entries(pkg.packages).filter(([p])=>p && fs.existsSync(path.join(candidate,p))).map(([p,v])=>p+" "+v.version+" "+(v.license||"see package")).join("\n"));
-for(const f of ["Setup.swift","build.mjs","install.mjs","first-install.mjs"])copy(path.join(here,f),path.join(resources,"Source",f));
-swift([path.join(here,"Setup.swift")],path.join(app,"MacOS/Setup"));
+for(const f of ["Setup.swift","build.mjs","release-inputs.mjs","install.mjs","first-install.mjs"])copy(path.join(here,f),path.join(resources,"Source",f));
+const fileEnvironmentUI=path.join(src,"control-app/FileEnvironment.swift");
+copy(fileEnvironmentUI,path.join(resources,"Source/FileEnvironment.swift"));
+swift([path.join(here,"Setup.swift"),fileEnvironmentUI],path.join(app,"MacOS/Setup"));
 const plist={...info,CFBundleIdentifier:"io.github.huangwua.ai-bridge.installer",CFBundleExecutable:"Setup",CFBundleName:"安装 AI Bridge",CFBundleDisplayName:"安装 AI Bridge",NSHumanReadableCopyright:"AI Bridge • Apple silicon"};
 delete plist.BridgeDiagnosticMaxFileMiB;
 exec("/usr/bin/plutil",["-convert","xml1","-o",path.join(app,"Info.plist"),"-"],{input:JSON.stringify(plist)});

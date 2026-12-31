@@ -3,7 +3,8 @@ import { constants } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { canonicalDirectory, isPathInside } from "../security/paths.js";
+import { isPathInside } from "../security/paths.js";
+import { validateReadOnlyRoots } from "./shared-directories.js";
 import { bridgeConfigSchema, type BridgeConfig } from "./schema.js";
 
 const weComCredentialsSchema = z.object({
@@ -72,15 +73,8 @@ async function physicalPath(value: string): Promise<string> {
   }
 }
 
-export async function checkReadOnlyRoots(roots: string[]) {
-  for (const root of roots) {
-    if (root !== await canonicalDirectory(root) || isPathInside(root, homedir())
-      || root.split(path.sep).some(part => part.startsWith(".")) || isPathInside(path.join(homedir(), "Library"), root))
-      throw new Error("请选择实际项目目录，不能共享主目录、隐藏目录、个人资料库或符号链接");
-  }
-}
-
-type LoadOptions = { createStateDir?: boolean; validatePaths?: boolean };
+type LoadOptions = { createStateDir?: boolean; validatePaths?: boolean; retainedRoots?: true | readonly string[];
+  retainedSkillRoot?: string | null };
 export async function loadConfig(configPath: string, options: LoadOptions = {}): Promise<BridgeConfig> {
   return (await loadConfigDocument(configPath, options)).config;
 }
@@ -108,11 +102,21 @@ export async function loadConfigDocument(configPath: string, options: LoadOption
   if (credentialsFile) assertConcrete(credentialsFile, "wecom.credentialsFile");
   if (skillRoot) assertConcrete(skillRoot, "members.sharing.skillRoot");
   assertBridgePathsSeparated(skillRoot, stateDir, credentialsFile, absoluteConfigPath);
-  if (options.validatePaths !== false) {
-    await checkReadOnlyRoots(parsed.members.sharing.readOnlyRoots);
-    for (const root of parsed.members.sharing.readOnlyRoots) {
-      assertBridgePathsSeparated(root, await physicalPath(stateDir),
-        credentialsFile ? await physicalPath(credentialsFile) : null, await realpath(absoluteConfigPath), "共享只读目录");
+  const roots = parsed.members.sharing.readOnlyRoots;
+  if (options.validatePaths !== false && (roots.length || skillRoot)) {
+    const physicalState = await physicalPath(stateDir);
+    const credentials = credentialsFile ? await physicalPath(credentialsFile) : null;
+    const file = await realpath(absoluteConfigPath);
+    for (const root of roots) {
+      assertBridgePathsSeparated(root, stateDir, credentialsFile, absoluteConfigPath, "共享只读目录");
+      assertBridgePathsSeparated(root, physicalState, credentials, file, "共享只读目录");
+    }
+    await validateReadOnlyRoots(roots, options.retainedRoots);
+    // A saved skill source is never followed at startup. Discovery must
+    // verify the directory without following aliases before reading a skill.
+    if (skillRoot) {
+      const retained = options.retainedRoots === true || options.retainedSkillRoot === skillRoot;
+      assertBridgePathsSeparated(retained ? skillRoot : await physicalPath(skillRoot), physicalState, credentials, file);
     }
   }
   if (options.createStateDir) {
@@ -121,12 +125,6 @@ export async function loadConfigDocument(configPath: string, options: LoadOption
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("stateDir must be a regular directory, not a symlink");
     if ((info.mode & 0o077) !== 0) throw new Error("stateDir must only be accessible by its owner (chmod 700)");
     if (typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("stateDir must be owned by the current user");
-  }
-  // A missing source must not prevent revocation. Discovery separately checks
-  // existence and the physical source of each selected skill.
-  if (skillRoot && options.validatePaths !== false) {
-    assertBridgePathsSeparated(await physicalPath(skillRoot), await physicalPath(stateDir),
-      credentialsFile ? await physicalPath(credentialsFile) : null, await realpath(absoluteConfigPath));
   }
   const config: BridgeConfig = { ...parsed, stateDir, wecom: { ...parsed.wecom, credentialsFile },
     members: { ...parsed.members, sharing: { ...parsed.members.sharing, skillRoot } } };

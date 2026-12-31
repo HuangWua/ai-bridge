@@ -6,6 +6,8 @@ struct BridgeDashboard: View {
     let openModels: () -> Void
     let openAccess: () -> Void
     let openService: () -> Void
+    let openChanges: () -> Void
+    @State private var opening: ConfigPreview?
     @State private var summary: PrivateChatSummary?
     @State private var owners: [String: String] = [:]
     @State private var showHistory = false
@@ -30,6 +32,11 @@ struct BridgeDashboard: View {
                     }
                 }
                 serviceStrip
+                if let members = runtime?.members, members.total == 0 || (listening && members.total == 1 && firstReply != nil) {
+                    firstChatGuide
+                } else if ready, runtime?.members?.enabled == false {
+                    InlineNotice(icon: "bubble.left.and.bubble.right", text: "私聊已关闭。点「管理服务」开启「接收私聊消息」，再到「变更与回滚」确认应用。", tone: .blue)
+                }
                 if stale {
                     InlineNotice(icon: "exclamationmark.triangle", text: "无法核实当前范围的统计。请同步配置，检查机器人归属和本地数据。", tone: .warning)
                 } else if let summary {
@@ -79,6 +86,53 @@ struct BridgeDashboard: View {
                 }
                 do { try await Task.sleep(for: .seconds(12)) } catch { return }
             }
+        }
+    }
+
+    private var firstReply: PrivateChatSummary.Reply? {
+        guard !stale, let summary, summary.tasks.total == 1 else { return nil }
+        return summary.sessions.first(where: { $0.tasks.total == 1 })?.recent.first
+    }
+
+    private var firstChatGuide: some View {
+        let connected = ready && runtime?.wecomEnabled == true
+        let step = !connected ? 1 : listening ? 3 : 2
+        return SectionCard(title: "开始第一次私聊", subtitle: "第 \(step) 步，共 3 步　·　核对服务 → 开启私聊 → 试发消息") {
+            HStack(alignment: .center, spacing: 16) {
+                if !connected {
+                    Text("请先核对企业微信连接和服务状态。服务就绪后，回到这里开启私聊。")
+                    Spacer()
+                    Button("检查服务", action: openService)
+                } else if listening {
+                    Text(firstReply?.firstChatGuidance ?? "在企业微信里单聊机器人，发送「你好」。以企微里收到回复为准。没有回复时，请检查机器人可见范围和会话记录。")
+                    Spacer()
+                    Button("查看会话", action: openSessions)
+                } else if let reason = store.firstChatBlocker {
+                    Text(reason)
+                    Spacer()
+                    if store.hasChanges || store.draftConflict {
+                        Button("查看草稿", action: openChanges)
+                    } else {
+                        Button("查看设置", action: openService)
+                    }
+                } else {
+                    Text("建议先在企微后台只允许自己联系机器人。基础问答无需共享本机工具、技能或目录。")
+                    Spacer()
+                    Button("开启私聊…") { Task { opening = await store.prepareFirstChat() } }
+                        .buttonStyle(.borderedProminent).tint(AppPalette.blue)
+                        .disabled(store.isBusy)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(AppPalette.navy)
+        }
+        .confirmationDialog("确认开启企微私聊？", isPresented: Binding(
+            get: { opening != nil }, set: { if !$0 { opening = nil } }
+        ), titleVisibility: .visible, presenting: opening) { proposal in
+            Button("确认开启并检查服务") { Task { await store.confirmFirstChat(proposal) } }
+            Button("取消", role: .cancel) {}
+        } message: { proposal in
+            Text("r\(proposal.currentRevision) → r\(proposal.nextRevision) 只开启「接收私聊消息」。所有能在企微联系机器人的人都能提问、发附件和生成文件。不会共享本机目录、技能或工具，也不会开启联网搜索。确认后服务会短暂重启并检查状态。")
         }
     }
 

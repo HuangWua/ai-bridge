@@ -44,7 +44,7 @@ export class BridgeRuntime {
 
   static async start(configPath: string, trace = new StartupTrace()): Promise<BridgeRuntime> {
     await trace.enter("configuration");
-    const config = await loadConfig(configPath, { createStateDir: true });
+    const config = await loadConfig(configPath, { createStateDir: true, retainedRoots: true });
     if (!config.wecom.enabled) throw new Error("start 命令需要启用 wecom；关闭状态仅用于离线测试");
     const logger = createLogger(config.logging.level, {
       stateDir: config.stateDir,

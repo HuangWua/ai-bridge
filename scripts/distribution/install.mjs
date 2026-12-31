@@ -13,6 +13,7 @@ import { canonicalDigest } from "./dist/config/canonical.js";
 import { checkInstallation, credentialIdentity, initialConfiguration, installationAction, lastAppliedDigest, setupFailure, verifyRepairRecord } from "./first-install.mjs";
 import { execFileSync } from "node:child_process";
 import { loadConfig } from "./dist/config/load.js";
+import { inspectFileEnvironment } from "./dist/compute/file-environment.js";
 import { cliExecution } from "./dist/codex-runtime/cli-selection.js";
 import { newerVersion } from "./dist/codex-runtime/cli-release.js";
 import { planReleaseUpgrade, assertReleaseConfig } from "./dist/codex-runtime/release-upgrade.js";
@@ -33,6 +34,12 @@ const layout = runtimeLayout(state);
 const agent = path.join(home, "Library/LaunchAgents/com.openai.wecom-codex-bridge.plist");
 const exists = file => !!fs.lstatSync(file, { throwIfNoEntry: false });
 const progress = name => console.log(name);
+async function checkFileEnvironment() {
+  progress("FILE_CHECK");
+  // The installer's line protocol is ASCII and can be split between any two bytes.
+  const report = await inspectFileEnvironment().catch(() => null);
+  progress("FILE_REPORT " + (report ? Buffer.from(JSON.stringify(report)).toString("base64") : "-"));
+}
 const run = (bin, args, opts = {}) => execFileSync(bin, args, { cwd: root, stdio: "ignore", ...opts });
 const command = (script, ...args) => run(node, ["--disable-warning=ExperimentalWarning", script, ...args]);
 let failure = "STATE";
@@ -266,6 +273,7 @@ async function serviceExisting() {
   }
   if (!plan.missing && plan.version !== target && !plan.previewDigest) { failure = "NOT_READY"; throw Error(); }
   const action = plan.previewDigest ? "UPGRADE" : plan.missing ? "REPAIR" : "REINSTALL";
+  await checkFileEnvironment();
   progress(["EXISTING", plan.version, plan.ready ? "READY" : plan.canStart ? "STOPPED" : "UNKNOWN",
     plan.missing ? "MISSING" : "PRESENT", action].join(" "));
   failure = "RECOVERY";
@@ -309,6 +317,7 @@ async function start() {
   progress("CHECK");
   command("dist/cli.js","doctor","--offline","--config",config);
   const controller = await prepareController(root, digest.sha256);
+  await checkFileEnvironment();
   failure = "STATE";
   await check();
   initialConfiguration(state, template, id);

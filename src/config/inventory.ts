@@ -1,18 +1,20 @@
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "pino";
 import { CodexAppServerClient, type CodexAppServerClientOptions } from "../adapters/codex/client.js";
 import { fingerprintInstalledPlugin } from "../adapters/codex/installed-plugin.js";
-import { originDigest, registration, serverId, toolSettings, type MemberToolPolicy, type SharedTool } from "../adapters/codex/member-policy.js";
-import { sharedSkill, skillKey, SkillSourceError, type SharedSkill } from "../adapters/codex/member-skills.js";
+import { originDigest, registration, serverId, toolId, toolSettings, type MemberToolPolicy, type SharedTool } from "../adapters/codex/member-policy.js";
+import { projectSkillSource, sharedSkill, skillKey, SkillSourceError, type SharedSkill } from "../adapters/codex/member-skills.js";
 import { taskServer } from "../adapters/codex/task-mcp.js";
 import { toolContract } from "../adapters/codex/tool-contract.js";
 import type { McpServerStatus } from "../generated/codex/v2/McpServerStatus.js";
 import type { SkillMetadata } from "../generated/codex/v2/SkillMetadata.js";
 import { canonicalDigest } from "./canonical.js";
 import { isCodexManagedMcp, isCodexManagedPlugin } from "./extension-scope.js";
+import { checkReadOnlyRoots, probeDirectory, type RootIssue } from "./shared-directories.js";
+import { isPathInside } from "../security/paths.js";
 import { PluginSourceError, type TrustedPluginFingerprint } from "./plugin-trust.js";
-import type { BridgeConfig } from "./schema.js";
+import { validSharingPart, type BridgeConfig } from "./schema.js";
 
 export interface SharingItem {
   kind: "tools" | "skills";
@@ -34,6 +36,19 @@ export interface CapabilityInventorySnapshot {
   sourceDigest: string;
   items: SharingItem[];
   warnings: string[];
+  notes?: string[];
+  rootIssues?: RootIssue[];
+}
+
+function sourceIssue(live: McpServerStatus) {
+  if (live.environmentId != null && live.environmentId !== "local") return "仅支持本机来源，请在本机 Codex 中核对";
+  if (live.runtimeStatus === "disabled") return "服务已停用，请在 Codex 中启用后刷新";
+  if (live.authStatus === "notLoggedIn" || live.runtimeStatus === "authenticationRequired") return "请在 Codex 登录此来源后刷新";
+  if (live.toolsError != null || live.runtimeStatus === "failed" || live.runtimeStatus === "cancelled")
+    return "未能读取工具清单，请在 Codex 测试连接后刷新";
+  if (live.runtimeStatus !== null && live.runtimeStatus !== "connected" && !(live.pluginId && live.runtimeStatus === "notStarted"))
+    return "服务还未就绪，连接后请刷新";
+  return null;
 }
 
 function inspectTool(live: McpServerStatus, name: string, raw: Record<string, unknown>, plugin?: TrustedPluginFingerprint) {
@@ -41,11 +56,11 @@ function inspectTool(live: McpServerStatus, name: string, raw: Record<string, un
   const key = server + "/" + name;
   const tool = live.tools[name];
   const pluginId = live.pluginId;
-  if (!tool || tool.name !== name || !serverId.test(server) || server === taskServer || !serverId.test(name)
-    || live.toolsError != null || live.authStatus === "notLoggedIn" || (live.environmentId != null && live.environmentId !== "local")
-    || !(live.runtimeStatus === null || live.runtimeStatus === "connected" || (pluginId && live.runtimeStatus === "notStarted")))
-    throw new Error("来源未就绪或注册不唯一");
-  if (live.resources.length || live.resourceTemplates.length) throw new Error("来源同时开放了未授权资源");
+  if (!tool || tool.name !== name || !serverId.test(server) || server === taskServer || !toolId.test(name)
+    || !validSharingPart(server) || !validSharingPart(name)) throw new Error("请核对服务和工具标识是否有效且一致");
+  const issue = sourceIssue(live);
+  if (issue) throw new Error(issue);
+  if (live.resources.length || live.resourceTemplates.length) throw new Error("来源同时开放未授权资源，请使用独立只读来源");
   if (pluginId && !plugin) throw new Error("Codex 未确认插件已安装并启用");
   if (plugin && !Object.hasOwn(plugin.serverDigests, server)) throw new Error("插件清单与 Codex 注册的服务不一致");
   // config/read may omit restrictions in a plugin's own manifest. It can
@@ -66,7 +81,8 @@ function inspectTool(live: McpServerStatus, name: string, raw: Record<string, un
   const flags = hints ?? {};
   const readOnly = flags.readOnlyHint === true && flags.destructiveHint === false;
   const manual = !!plugin && Object.keys(flags).every(name => name === "title");
-  if (!readOnly && !manual) throw new Error("未核实为可共享的只读操作");
+  if (!readOnly && !manual) throw new Error(flags.readOnlyHint === false || flags.destructiveHint === true
+    ? "可能写入或删除数据，不能共享" : "只读声明不完整，请联系来源维护者核实");
   const serviceRead = reg.inheritedPrompt;
   if (reg.mode === "prompt" && !serviceRead) throw new Error("本机要求逐次询问");
   if (!serviceRead && reg.mode !== "approve" && reg.mode !== "writes") throw new Error("无法确认无人值守调用策略");
@@ -88,21 +104,65 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
   await mkdir(cwd, { recursive: true, mode: 0o700 });
   const sharing = config.members.sharing;
   const warnings: string[] = [];
+  const notes: string[] = [];
+  const roots = sharing.readOnlyRoots;
   const source = sharing.skillRoot;
-  const root = source && await realpath(source).catch(() => null) === source ? source : null;
-  if (source && !root) warnings.push("技能来源不存在或路径变化。");
+  const [rootIssues, folder] = await Promise.all([
+    inspect ? checkReadOnlyRoots(roots).then(result => result.issues) : [],
+    source ? probeDirectory(projectSkillSource(source).directory) : null,
+  ]);
+  if (rootIssues.length) warnings.push(rootIssues.length + " 个只读目录不可用，已暂停读取。请在「通用能力」核对。");
+  const blocked = (file: string) => rootIssues.some(issue => isPathInside(roots[issue.index]!, file));
+  const root = source && folder?.ok && !blocked(source) ? source : null;
+  if (source && !root) warnings.push("项目技能目录" + (folder && !folder.ok ? folder.reason : "不可用")
+    + "，请检查 .agents/skills，重新选择实际文件夹后刷新。");
   const localOnly = !inspect && !Object.keys(sharing.tools).length
     && Object.keys(sharing.skills).every(key => key.startsWith("user/") || key.startsWith("repo/"));
-  const plugins = localOnly ? [] : (await client.listInstalledPlugins(root ? [cwd, root] : [cwd])).filter(p => p.summary.enabled);
+  // A console scan can show independent healthy sources. Runtime discovery
+  // must still enumerate everything needed to disable unselected sources.
+  async function scan<T>(request: () => Promise<T[]>, message: string): Promise<T[]> {
+    try { return await request(); }
+    catch (error) {
+      if (!inspect) throw error;
+      warnings.push(message);
+      return [];
+    }
+  }
+  const installed = localOnly ? [] : await scan(() => client.listInstalledPlugins(root ? [cwd, root] : [cwd],
+    count => warnings.push(count + " 个插件市场未加载，请在 Codex 核对来源后刷新。")), "未能读取插件列表，请在 Codex 检查插件后刷新。");
+  const plugins = installed.filter(p => p.summary.enabled);
+  const invalidSkills = (count: number) => warnings.push(count + " 份技能资料未被 Codex 解析，请检查 SKILL.md 的名称、说明和格式。");
   const [raw, live, normal, fromRoot] = await Promise.all([client.readEffectiveConfig(cwd),
-    localOnly ? [] : client.listMcpServerStatuses(), client.listSkills(cwd), root ? client.listSkills(root).catch(() => {
-      warnings.push("无法核对项目技能。"); return [];
+    localOnly ? [] : scan(() => client.listMcpServerStatuses(), "未能读取工具清单，请在 Codex 核对服务连接后刷新。"),
+    scan(() => client.listSkills(cwd, invalidSkills), "未能读取本机技能，请检查 Codex 后刷新。"),
+    root ? client.listSkills(projectSkillSource(root).cwd, invalidSkills).catch(() => {
+      warnings.push("无法核对项目技能，请检查项目和读取权限后刷新。"); return [];
     }) : []]);
   const selectedPlugins = new Map<string, TrustedPluginFingerprint>();
   const pluginErrors = new Map<string, string>();
   const skillsByPath = new Map<string, SkillMetadata>();
   for (const skill of [...normal, ...fromRoot]) skillsByPath.set(skill.path, skill);
   const foundSkills = [...skillsByPath.values()];
+  if (inspect) {
+    const excluded = foundSkills.filter(s => s.scope === "system" || s.pluginId && isCodexManagedPlugin(s.pluginId)).length;
+    const managed = live.filter(s => isCodexManagedMcp(s.name, s.pluginId)).length;
+    if (excluded || managed) notes.push("系统和平台托管能力不参与共享，已略过 " + excluded + " 个技能、" + managed + " 个工具来源。");
+    for (const { summary, marketplaceName } of installed) {
+      if (!summary.enabled && !isCodexManagedPlugin(summary.id, marketplaceName))
+        notes.push(summary.id + " · 插件已停用，需在 Codex 启用后刷新。");
+    }
+    for (const service of live) {
+      if (isCodexManagedMcp(service.name, service.pluginId) || Object.keys(service.tools).length) continue;
+      warnings.push(service.name + " · " + (sourceIssue(service) ?? "该来源没有列出工具，请在 Codex 核对已启用工具。"));
+    }
+    for (const [name, entry] of Object.entries(raw.mcp_servers ?? {})) {
+      if (!serverId.test(name) || isCodexManagedMcp(name) || live.some(s => s.name === name)) continue;
+      if (entry?.enabled === false) notes.push(name + " · 服务已停用，需在 Codex 启用后刷新。");
+      else warnings.push(name + " · 已配置但没有返回服务状态，请核对连接后刷新。");
+    }
+    if (root && !fromRoot.some(s => s.scope === "repo" && !s.pluginId))
+      notes.push("所选位置未发现项目技能，请检查项目下的 .agents/skills/技能目录/SKILL.md。");
+  }
   for (const entry of plugins) {
     const { summary } = entry;
     if (isCodexManagedPlugin(summary.id, entry.marketplaceName) || pluginErrors.has(summary.id)) continue;
@@ -145,13 +205,17 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
       } catch (e) { row.status = (e as Error).message; }
     }
   }
+  const enabledKeys = new Set(foundSkills.filter(skill => skill.enabled).map(skillKey));
   for (const skill of foundSkills) {
     if (skill.scope === "system" || skill.pluginId && isCodexManagedPlugin(skill.pluginId)) continue;
     const key = skillKey(skill);
+    // One row per key. A disabled copy must not replace the active entry.
+    if (!skill.enabled && enabledKeys.has(key)) continue;
     if (!inspect && !sharing.skills[key]) continue;
     const row = add("skills", key, skill.pluginId);
+    if (blocked(skill.path)) { row.status = "所在共享目录不可用，请重连后刷新"; continue; }
     if (skill.pluginId && pluginErrors.has(skill.pluginId)) { row.status = pluginErrors.get(skill.pluginId)!; continue; }
-    if (foundSkills.some(t => t !== skill && t.name === skill.name && t.enabled)) { row.status = "技能名称冲突"; continue; }
+    if (foundSkills.some(t => t !== skill && t.name === skill.name && t.enabled)) { row.status = "技能名称冲突，请在 Codex 只启用一个同名来源"; continue; }
     try {
       const entry = await sharedSkill(skill, root, selectedPlugins.get(skill.pluginId ?? ""), sharing.readOnlyRoots);
       skills.set(key, entry);
@@ -179,7 +243,9 @@ export async function discoverCapabilities(config: BridgeConfig, client: Pick<Co
     }
   }
   const snapshot: CapabilityInventorySnapshot = { capturedAt: new Date().toISOString(), sourceRevision: config.revision,
-    sourceDigest: canonicalDigest(config), items: [...items.values()].sort((a, b) => a.key.localeCompare(b.key)), warnings };
+    sourceDigest: canonicalDigest(config), items: [...items.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    warnings: [...new Set(warnings)], ...(notes.length ? { notes } : {}),
+    ...(rootIssues.length ? { rootIssues } : {}) };
   const policy: MemberToolPolicy = { cwd, servers: localOnly
     ? Object.keys(raw.mcp_servers ?? {}).filter(name => name !== "codex_apps").map(name => ({ name, pluginId: null }))
     : live.filter(s => s.name !== "codex_apps").map(({ name, pluginId }) => ({ name, pluginId })),

@@ -44,6 +44,7 @@ export class MemberPolicyMismatch extends Error {
 
 export const memberPluginId = /^[a-zA-Z0-9_-]+@[a-zA-Z0-9_-]+$/u;
 export const serverId = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/u;
+export const toolId = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/u;
 export function originDigest(server: McpServerStatus) {
   return canonicalDigest([server.name, server.pluginId, server.environmentId ?? null, server.httpOrigin, server.authStatus]);
 }
@@ -143,10 +144,15 @@ export function memberStartupArgs(policy: MemberToolPolicy): string[] {
     else {
       settings.push(prefix + "enabled_tools=" + JSON.stringify(enabled.map(t => t.name)));
       if (!pluginId) settings.push(prefix + 'startup_readiness="connection"');
-      for (const t of enabled) if (t.serviceRead) {
-        if (t.key !== name + "/" + t.name || !serverId.test(t.name)) throw new MemberPolicyMismatch("registration");
-        settings.push(prefix + "tools." + t.name + '.approval_mode="approve"');
-      }
+      if (enabled.some(t => t.key !== name + "/" + t.name || !toolId.test(t.name)))
+        throw new MemberPolicyMismatch("registration");
+      const reviewed = enabled.filter(t => t.serviceRead);
+      // Codex splits override paths on every dot. Keep the reviewed names in
+      // one TOML table when any literal key would otherwise become a path.
+      if (reviewed.some(t => t.name.includes("."))) {
+        const rules = reviewed.map(t => JSON.stringify(t.name) + '={approval_mode="approve"}');
+        settings.push(prefix + "tools={" + rules.join(",") + "}");
+      } else for (const t of reviewed) settings.push(prefix + "tools." + t.name + '.approval_mode="approve"');
     }
   }
   const selected = new Set(policy.skills.map(s => s.path));

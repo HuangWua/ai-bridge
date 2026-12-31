@@ -135,6 +135,7 @@ final class BridgeStore: ObservableObject {
     @Published private(set) var preview: ConfigPreview?
     @Published private(set) var history: [ConfigHistoryEntry] = []
     @Published private(set) var doctorChecks: [DoctorCheck] = []
+    @Published private(set) var fileEnvironment: FileEnvironment?
     @Published private(set) var inputBatchDiagnostics: InputBatchDiagnosticsSnapshot?
     @Published private(set) var inputBatchDiagnosticsError: String?
     @Published private(set) var diagnosticHealth: DiagnosticHealth?
@@ -471,6 +472,88 @@ final class BridgeStore: ObservableObject {
         }
     }
 
+    private func requestPreview(_ proposal: JSONValue, revision: Int, digest: String) async throws -> ConfigPreview {
+        let result = try await readPage(.request("preview", fields: [
+            "expectedRevision": .number(Double(revision)),
+            "expectedDigest": .string(digest),
+            "reviewedToolPins": reviewedToolPins,
+            "draft": proposal,
+        ]), as: ConfigPreview.self)
+        guard result.currentRevision == revision, result.currentDigest == digest else {
+            throw ControlClientError.malformedResponse("变更预览与草稿基线不一致，请重新同步。")
+        }
+        return result
+    }
+
+    /// Only the unmodified, basic first-use scope has a one-step confirmation.
+    var firstChatBlocker: String? {
+        guard let snapshot, snapshot.service.runtime.ready, snapshot.service.runtime.wecomEnabled else {
+            return "请先在「企微与服务」核对连接并启动服务。"
+        }
+        if draftConflict || hasChanges { return "有未应用的修改，请先到「变更与回滚」处理草稿。" }
+        guard snapshot.digest == draftBaseDigest, revision == draftBaseRevision,
+              snapshot.service.runtime.configRevision == revision, draft == snapshot.config,
+              snapshot.config.value(at: ["members", "enabled"]) == .bool(false),
+              snapshot.service.runtime.members?.enabled == false else { return "私聊状态已变化，请重新同步。" }
+        if let reason = snapshot.configurationBlocker { return reason }
+        guard snapshot.config.value(at: ["members", "sharing"]) == .object([
+            "tools": .object([:]), "skills": .object([:]), "readOnlyRoots": .array([]), "skillRoot": .null,
+            "publicSearch": .bool(false), "readAttachments": .bool(true), "createFiles": .bool(true),
+        ]), snapshot.config.value(at: ["wecom", "proactiveSend"]) == .bool(false) else {
+            return "已有自定义范围，请核对「共享范围」后在「企微与服务」手动开启私聊。"
+        }
+        return inputBatchConfigurationIssues.first?.message ?? messageOutputConfigurationIssues.first?.message
+    }
+
+    private func matchesFirstChat(_ proposal: ConfigPreview) -> Bool {
+        guard var expected = draft, proposal.currentRevision == revision, proposal.currentDigest == draftBaseDigest,
+              proposal.nextRevision == revision + 1, proposal.changes.count == 1,
+              let change = proposal.changes.first, change.path == "/members/enabled", change.risk == "high",
+              change.before == .bool(false), change.after == .bool(true), !proposal.changeDigest.isEmpty,
+              proposal.inventoryWarnings.isEmpty, proposal.configurationWarnings?.isEmpty != false,
+              let updated = proposal.candidate.value(at: ["updatedAt"]) else { return false }
+        expected.setValue(.bool(true), at: ["members", "enabled"])
+        expected.setValue(.number(Double(proposal.nextRevision)), at: ["revision"])
+        expected.setValue(updated, at: ["updatedAt"])
+        return proposal.candidate == expected
+    }
+
+    // Preview a copy. Cancelling the confirmation never edits the shared draft.
+    func prepareFirstChat() async -> ConfigPreview? {
+        if let reason = firstChatBlocker { errorMessage = reason; return nil }
+        guard var proposal = draft, let digest = draftBaseDigest else { return nil }
+        proposal.setValue(.bool(true), at: ["members", "enabled"])
+        var result: ConfigPreview?
+        await perform(.previewing) {
+            let checked = try await self.requestPreview(proposal, revision: self.revision, digest: digest)
+            guard self.firstChatBlocker == nil, self.matchesFirstChat(checked) else {
+                throw ControlClientError.operationFailed("预览与首次开通范围不一致，请同步后到「变更与回滚」核对。")
+            }
+            result = checked
+        }
+        return result
+    }
+
+    func confirmFirstChat(_ proposal: ConfigPreview) async {
+        if let reason = firstChatBlocker { errorMessage = reason; return }
+        guard !isBusy, matchesFirstChat(proposal) else {
+            errorMessage = "开通预览已失效，请重新核对。"
+            return
+        }
+        setBool(["members", "enabled"], value: true)
+        preview = proposal
+        await applyChanges(refreshCapabilities: false)
+        guard errorMessage == nil, !hasChanges, let result = lastApplyResult,
+              result.changeDigest == proposal.changeDigest else { return }
+        guard result.serviceRestarted, let runtime = snapshot?.service.runtime, runtime.ready, runtime.wecomEnabled,
+              runtime.configRevision == result.nextRevision, runtime.members?.enabled == true,
+              snapshot?.config.value(at: ["members", "enabled"]) == .bool(true) else {
+            notice = StoreNotice(tone: .warning, message: "已收到配置回执，尚未核实私聊服务就绪。请同步并检查「企微与服务」。")
+            return
+        }
+        notice = StoreNotice(tone: .success, message: "私聊已开启，服务已就绪。请在企微单聊机器人，核对实际回复。")
+    }
+
     func previewChanges() async {
         if let message = inputBatchConfigurationIssues.first?.message ?? messageOutputConfigurationIssues.first?.message {
             preview = nil
@@ -484,17 +567,9 @@ final class BridgeStore: ObservableObject {
         }
         await perform(.previewing) {
             self.preview = nil
-            let preview: ConfigPreview = try await self.readPage(.request("preview", fields: [
-                "expectedRevision": .number(Double(baseRevision)),
-                "expectedDigest": .string(baseDigest),
-                "reviewedToolPins": self.reviewedToolPins,
-                "draft": draft,
-            ]), as: ConfigPreview.self)
+            let preview = try await self.requestPreview(draft, revision: baseRevision, digest: baseDigest)
             guard self.draft == draft, self.draftBaseDigest == baseDigest else {
                 throw ControlClientError.operationFailed("预览期间草稿已变化，请重新生成变更清单。")
-            }
-            guard preview.currentRevision == baseRevision, preview.currentDigest == baseDigest else {
-                throw ControlClientError.malformedResponse("变更预览与草稿基线不一致，请重新同步。")
             }
             self.preview = preview
             self.notice = preview.changes.isEmpty
@@ -503,7 +578,7 @@ final class BridgeStore: ObservableObject {
         }
     }
 
-    func applyChanges() async {
+    func applyChanges(refreshCapabilities: Bool = true) async {
         guard let draft, let preview, let baseRevision = draftBaseRevision, let baseDigest = draftBaseDigest else { return }
         if let reason = snapshot?.configurationBlocker {
             errorMessage = reason
@@ -534,7 +609,7 @@ final class BridgeStore: ObservableObject {
                   result.nextRevision == baseRevision + 1 else {
                 throw ControlClientError.malformedResponse("应用回执的修订号不符合预期，请同步状态确认。")
             }
-            try await self.reloadAfterMutation(result: result, refreshCapabilities: self.hasScannedInventory)
+            try await self.reloadAfterMutation(result: result, refreshCapabilities: refreshCapabilities && self.hasScannedInventory)
             self.lastApplyResult = result
             let restartText = result.serviceRestarted ? "并已完成服务健康检查" : "；服务当时未运行，无需重启"
             self.notice = StoreNotice(tone: .success, message: "配置已应用为 r\(result.nextRevision)\(restartText)。")
@@ -699,8 +774,22 @@ final class BridgeStore: ObservableObject {
         }
     }
 
+    func checkFileEnvironment() async {
+        await perform(.diagnosing) {
+            self.fileEnvironment = nil
+            self.fileEnvironment = try await self.readPage(.request("fileEnvironment"), as: FileEnvironment.self)
+        }
+    }
+
     func runDoctor() async {
         await perform(.diagnosing) {
+            self.fileEnvironment = nil
+            do {
+                self.fileEnvironment = try await self.readPage(.request("fileEnvironment"), as: FileEnvironment.self)
+            } catch {
+                try Task.checkCancellation()
+                self.fileEnvironment = .unknown
+            }
             self.doctorChecks = try await self.call(.request("doctor"), as: [DoctorCheck].self)
             self.inputBatchDiagnosticsError = nil
             do {
@@ -716,6 +805,8 @@ final class BridgeStore: ObservableObject {
                 self.notice = StoreNotice(tone: .warning, message: "检查发现必须处理的问题。")
             } else if self.inputBatchDiagnosticsError != nil {
                 self.notice = StoreNotice(tone: .warning, message: "上线检查已完成，但输入批次诊断明细读取失败。")
+            } else if self.fileEnvironment == .unknown || self.fileEnvironment?.limited.isEmpty == false {
+                self.notice = StoreNotice(tone: .info, message: "必须项检查通过，请查看本机文件环境的可选项。")
             } else {
                 self.notice = StoreNotice(tone: .success, message: "上线前检查通过。")
             }
@@ -913,7 +1004,8 @@ final class BridgeStore: ObservableObject {
     }
 
     func setReadOnlyRoots(_ roots: [String]) {
-        let paths = Set(roots).sorted()
+        // Match the configuration reader's UTF-16 ordering for directory issue indexes.
+        let paths = Set(roots).sorted { $0.utf16.lexicographicallyPrecedes($1.utf16) }
         guard !draftConflict, paths != readOnlyRoots else { return }
         set(.array(paths.map(JSONValue.string)), at: ["members", "sharing", "readOnlyRoots"])
     }
@@ -1272,6 +1364,7 @@ final class BridgeStore: ObservableObject {
 
     private func discoveryContext(for config: JSONValue) -> JSONValue {
         .object(["codex": config.value(at: ["codex"]) ?? .null,
+                 "readOnlyRoots": config.value(at: ["members", "sharing", "readOnlyRoots"]) ?? .array([]),
                  "skillRoot": config.value(at: ["members", "sharing", "skillRoot"]) ?? .null])
     }
 

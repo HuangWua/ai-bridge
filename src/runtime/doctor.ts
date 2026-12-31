@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { Logger } from "pino";
 import { CodexAppServerClient } from "../adapters/codex/client.js";
 import { loadConfig, readWeComCredentials } from "../config/load.js";
+import { checkReadOnlyRoots } from "../config/shared-directories.js";
 import { safeError } from "../security/redaction.js";
 import { BridgeDatabase } from "../storage/database.js";
 import { createLogger } from "../utils/logger.js";
@@ -30,7 +31,7 @@ async function commandVersion(command: string, args: string[]): Promise<string> 
 async function checkCodex(logger: Logger, configPath: string): Promise<DoctorCheck> {
   let client: CodexAppServerClient | null = null;
   try {
-    const config = await loadConfig(configPath);
+    const config = await loadConfig(configPath, { retainedRoots: true });
     if (!config.members.enabled) {
       client = new CodexAppServerClient(config, logger, { providerOnly: true });
       await client.start();
@@ -85,8 +86,15 @@ export async function runDoctor(configPath: string, options: { offline?: boolean
   const checks: DoctorCheck[] = [];
   let config;
   try {
-    config = await loadConfig(configPath);
+    config = await loadConfig(configPath, { retainedRoots: true });
+    const roots = config.members.sharing.readOnlyRoots;
+    const { issues } = await checkReadOnlyRoots(roots);
     checks.push({ name: "配置文件", ok: true, detail: configPath, required: true });
+    if (issues.length) checks.push({
+      name: "共享只读目录", ok: false, required: true,
+      detail: issues.map(item => "目录 " + (item.index + 1) + " " + item.reason).join("、")
+        + "。已暂停相应读取。请在「共享范围 → 通用能力」刷新，重新连接原目录或移除授权。",
+    });
   } catch (error) {
     return [{ name: "配置文件", ok: false, detail: safeError(error), required: true }];
   }

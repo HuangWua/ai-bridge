@@ -14,6 +14,7 @@ const sources = [
   "control-app/AppDiagnostics.swift",
   "control-app/JSONValue.swift",
   "control-app/ControlModels.swift",
+  "control-app/FileEnvironment.swift",
   "control-app/SharingCatalog.swift",
   "control-app/ConfigChangePresentation.swift",
   "control-app/ControlClient.swift",

@@ -22,6 +22,47 @@ private struct UpdateGalleryClient: ControlRequesting {
     }
 }
 
+// Allow first-use preview and cancellation in an offscreen window. No write route.
+private struct FirstChatGalleryClient: ControlRequesting {
+    let sample: PreviewClient
+    let enabled: Bool
+    let received: Bool
+    func cancelActiveCalls() {}
+    func call(_ request: JSONValue) async throws -> JSONValue {
+        var value = try await sample.call(request)
+        switch request.value(at: ["command"])?.stringValue {
+        case "snapshot":
+            value.setValue(.bool(true), at: ["canApply"])
+            value.setValue(.object(["idle": .bool(true), "blockers": .array([])]), at: ["maintenanceSnapshot"])
+            value.setValue(.bool(enabled), at: ["config", "members", "enabled"])
+            value.setValue(.bool(enabled), at: ["service", "runtime", "members", "enabled"])
+            if received { value.setValue(.number(1), at: ["service", "runtime", "members", "total"]) }
+        case "service":
+            value.setValue(.bool(enabled), at: ["runtime", "members", "enabled"])
+            if received { value.setValue(.number(1), at: ["runtime", "members", "total"]) }
+        case "privateChatSummary" where received:
+            typealias Info = PrivateChatSummary
+            let counts = Info.Counts(total: 1, active: 0, queued: 0, failed: 0, succeeded: 1, cancelled: 0,
+                                     needsAttention: 1, waiting: 0, averageSeconds: 5)
+            let files = Info.Files(count: 0, bytes: nil, expired: 0, nextExpiryAt: nil)
+            let reply = Info.Reply(id: "T", status: "SUCCEEDED", revision: 1, receivedMs: nil, expiresMs: nil,
+                                   cliVersion: nil, textReceipt: "UNCERTAIN", delivery: "UNCERTAIN", files: [])
+            let row = Info.Row(id: "S", ownerRef: "U", lastActivityAt: nil, latestStatus: "SUCCEEDED", tasks: counts,
+                               attachments: files, artifacts: files, recent: [reply])
+            let data = Info(fetchedAt: ISO8601DateFormatter().string(from: sample.now), enabled: true, page: 1,
+                            pageSize: 4, totalSessions: 1, totalUsers: 1, tasks: counts, attachments: files, artifacts: files, sessions: [row])
+            return try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(data))
+        case "preview":
+            value.setValue(.number(2), at: ["candidate", "revision"])
+            value.setValue(.array([]), at: ["inventoryWarnings"])
+            value.setValue(.array([.object(["path": .string("/members/enabled"), "before": .bool(false),
+                "after": .bool(true), "risk": .string("high")])]), at: ["changes"])
+        default: break
+        }
+        return value
+    }
+}
+
 // Cache our hosting view, never the desktop.
 @main @MainActor
 struct PreviewGallery {
@@ -33,14 +74,20 @@ struct PreviewGallery {
             do {
                 try await smoke()
                 try await controlHitTests()
+                try await renderSetup()
                 for (page, name) in [(ConsolePage.overview, "overview"), (.engines, "engines"),
                                      (.capabilities, "capabilities"), (.contexts, "contexts"), (.settings, "settings")] {
                     try await render(page, name)
                     try await render(page, "\(name)-compact", width: 840, height: 600)
                 }
                 try await render(.capabilities, "capabilities-setup", scenario: .empty, width: 840, height: 600)
+                try await render(.capabilities, "capabilities-skills", width: 840, height: 600)
+                try await render(.capabilities, "capabilities-folders", width: 840, height: 740)
                 try await render(.capabilities, "capabilities-dark", width: 840, height: 600)
                 try await render(.overview, "empty", scenario: .empty)
+                try await render(.overview, "first-chat", scenario: .empty, width: 840, height: 660)
+                try await render(.overview, "first-receipt", scenario: .empty, width: 840, height: 660)
+                try await render(.settings, "file-environment", width: 840, height: 715)
                 try await render(.overview, "offline", scenario: .offline)
                 try await render(.overview, "missing", scenario: .missing, width: 1440, height: 1000)
                 try await render(.settings, "conversation", width: 1180, height: 800, messageTab: .content)
@@ -51,7 +98,7 @@ struct PreviewGallery {
                 try await render(.settings, "conversation-output-compact", width: 840, height: 680, messageTab: .output)
                 try await render(.settings, "messages", width: 1512, height: 900, messageTab: .delivery)
                 try await render(.settings, "messages-compact", width: 840, height: 680, messageTab: .delivery)
-                print("AI Bridge · 5 pages + message settings · 4 states · 23 native snapshots")
+                print("AI Bridge · 28 console + 3 installer snapshots")
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data("Preview failed: \(error)\n".utf8))
@@ -234,6 +281,37 @@ struct PreviewGallery {
         print("AI Bridge · Separate sharing checkbox and details, disclosure, step buttons and numeric entry verified")
     }
 
+    static func renderSetup() async throws {
+        let files = FileEnvironment(available: ["基础问答", "基础 Excel 和文档生成"],
+            limited: ["表格汇总", "高级工作簿", "图表绘制", "图片和 PDF 处理", "Office 文档预览"],
+            missing: ["Codex Python", "LibreOffice"], advice: "可先使用基础功能。")
+        let line = "FILE_REPORT " + (try JSONEncoder().encode(files)).base64EncodedString()
+        let stages = ["CHECK", "FILE_CHECK", line]
+        for (name, phases, expected) in [
+            ("install-files", stages + ["READY"], "READY"),
+            ("install-existing", stages + ["EXISTING 4.2.10 READY MISSING UPGRADE"], "EXISTING"),
+            ("install-finish", stages + ["READY", "SERVICE", "CONTROL", "DONE"], "DONE")
+        ] {
+            let view = NSHostingView(rootView: previewInstaller(phases, expected: expected))
+            let size = view.fittingSize
+            guard size.width == 550, size.height < 710 else { throw Failure.invalidSample }
+            let window = NSWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
+            window.contentView = view
+            window.orderBack(nil)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(160))
+            view.layoutSubtreeIfNeeded()
+            guard let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure.noImage }
+            view.cacheDisplay(in: view.bounds, to: image)
+            guard let png = image.representation(using: .png, properties: [:]) else { throw Failure.noImage }
+            try png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(name + ".png"))
+            print("\(name) \(image.pixelsWide)×\(image.pixelsHigh)")
+        }
+    }
+
     static func render(_ page: ConsolePage, _ name: String, scenario: PreviewScenario = .active,
                        width: CGFloat = 1180, height: CGFloat = 780, messageTab: MessageDesignTab? = nil) async throws {
         let size = NSSize(width: width, height: height)
@@ -243,19 +321,35 @@ struct PreviewGallery {
         window.alphaValue = 0
         window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
         let sample = PreviewClient(scenario: scenario)
-        let client: any ControlRequesting = page == .engines ? UpdateGalleryClient(sample: sample) : sample
+        let client: any ControlRequesting
+        if page == .engines { client = UpdateGalleryClient(sample: sample) }
+        else if page == .overview && scenario == .empty {
+            client = FirstChatGalleryClient(sample: sample, enabled: name != "empty", received: name == "first-receipt")
+        }
+        else { client = sample }
         let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
         await store.refresh()
         guard store.snapshot != nil else { throw Failure.invalidSample }
+        if name == "file-environment" {
+            await store.checkFileEnvironment()
+            guard store.fileEnvironment?.missing == ["LibreOffice"] else { throw Failure.invalidSample }
+        }
+        if name == "empty", store.firstChatBlocker != nil { throw Failure.invalidSample }
+        if name == "capabilities-folders" { store.setReadOnlyRoots(["/Example/Shared", "/Example/NAS", "/Example/Offline"]) }
         if page == .capabilities && name != "capabilities-setup" { await store.refreshInventory() }
+        if name == "capabilities-folders", store.inventory?.rootIssues?.map(\.reason) != ["连接超时", "目录离线"] {
+            throw Failure.invalidSample
+        }
         store.dismissNotice()
         if name == "engines-compact" {
             store.setString(["members", "model"], value: "offline-demo-model-with-a-very-long-display-name-unlisted-1234567890")
         }
         if page == .engines { await store.checkCliUpdate() }
         // For the minimum production size, omit the preview-only scenario bar.
+        let sharingPage: SharingPage = name == "capabilities-skills" ? .skills : name == "capabilities-folders" ? .general : .tools
         let content = width == 840 || messageTab != nil
-            ? AnyView(ConsoleRootView(store: store, initialPage: page, initialMessageTab: messageTab))
+            ? AnyView(ConsoleRootView(store: store, initialPage: page, initialMessageTab: messageTab, initialSharingPage: sharingPage,
+                                      initialSettings: name == "file-environment" ? .checks : .service))
             : AnyView(DemoConsole(scenario: scenario, page: page, preparedStore: store))
         let darkSystem = name == "capabilities-dark"
         if darkSystem { window.appearance = NSAppearance(named: .darkAqua) }
@@ -278,6 +372,20 @@ struct PreviewGallery {
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try data.write(to: output.appendingPathComponent(name + ".png"), options: .atomic)
         print("\(name) \(bitmap.pixelsWide)×\(bitmap.pixelsHigh)")
+        if name == "empty" {
+            try await click(in: window, x: 1074, y: 352)
+            try await Task.sleep(for: .milliseconds(260))
+            guard let prompt = window.attachedSheet, !store.hasChanges, store.errorMessage == nil,
+                  let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: prompt.windowNumber,
+                      context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
+            else { throw Failure.missedControl("first chat confirmation") }
+            if !prompt.performKeyEquivalent(with: escape) { prompt.sendEvent(escape) }
+            try await Task.sleep(for: .milliseconds(300))
+            guard window.attachedSheet == nil, !store.hasChanges, store.errorMessage == nil,
+                  !store.boolValue(["members", "enabled"]) else { throw Failure.missedControl("cancel first chat") }
+            print("AI Bridge · First chat button and cancel without a draft verified")
+        }
         if darkSystem {
             // Sample the empty canvas between the sidebar and content, across backing scales.
             func checkLightAppearance() throws {

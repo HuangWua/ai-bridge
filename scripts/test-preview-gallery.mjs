@@ -24,6 +24,7 @@ try {
     .map(file => path.join(root, "control-app", file));
   await run("/usr/bin/xcrun", ["swiftc", "-parse-as-library", "-D", "BRIDGE_PREVIEW",
     "-Onone", "-j", "3", "-framework", "AppKit", "-framework", "SwiftUI", ...sources,
+    path.join(root, "scripts/distribution/Setup.swift"),
     path.join(root, "control-app-tests", "PreviewGallery.swift"), "-o", binary], { timeout: 180_000 });
   const result = await run(binary, [output], { timeout: 180_000 });
   await cp(path.join(root, "control-app-tests/PreviewGallery.html"), path.join(output, "index.html"));

@@ -1,7 +1,7 @@
 import { seedCli } from "../fakes/cli.js";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -258,6 +258,60 @@ test("a local stop timeout is not an exit receipt, even after both signals", asy
   const confirmed = client.stop();
   child.emit("exit", 0, null);
   await confirmed;
+});
+
+test("共享盘离线和恢复期间，普通私聊仍交付给原发送人，保留私聊和原生线程", async t => {
+  const proto = CodexAppServerClient.prototype;
+  t.mock.method(proto, "start", async () => {});
+  t.mock.method(proto, "stop", async () => {});
+  t.mock.method(proto, "readEffectiveConfig", async () => ({}));
+  t.mock.method(proto, "listSkills", async () => []);
+  t.mock.method(proto, "startTurn", async () => assert.fail("不能启动模型"));
+  const agent = new FakeAgent({ memberToolIsolation: "supported" });
+  const visible: string[][] = [];
+  const engine: MemberEngine = {
+    async warmup() {}, async listSkills() { return []; },
+    async createAgent(run) {
+      const created = await factory.createAgent({ ...run, tools: [] });
+      try {
+        assert.ok(created instanceof CodexAgentAdapter && created["client"] instanceof CodexAppServerClient);
+        visible.push([...(created["client"]["options"].memberTools!.readOnlyRoots ?? [])]);
+      } finally { await created.stop(); }
+      return agent;
+    },
+  };
+  const { config, db, send, restartWith, channel } = await memberEngineFixture(t, engine);
+  const base = await realpath(path.dirname(config.stateDir));
+  const drive = path.join(base, "drive"), good = path.join(base, "docs");
+  await mkdir(good);
+  config.members.model = null;
+  config.members.reasoningEffort = null;
+  config.members.sharing.publicSearch = false;
+  config.members.sharing.readOnlyRoots = [drive, good];
+  await seedCli(config);
+  const factory = memberAgentFactory(config, createLogger("silent"));
+  await restartWith(engine);
+  const turn = async () => {
+    const previous = db.latestTask("member")?.id;
+    await send("你好 " + visible.length);
+    await waitFor(() => {
+      const task = db.latestTask("member");
+      return !!task && task.id !== previous && task.deliveryStatus === "DELIVERED";
+    });
+    const task = db.latestTask("member")!;
+    assert.equal(task.status, "SUCCEEDED");
+    return [task.sessionId, task.codexThreadId];
+  };
+  const first = await turn();
+  assert.ok(first[0] && first[1]);
+  await mkdir(drive);
+  assert.deepEqual(await turn(), first);
+  await rm(drive, { recursive: true });
+  assert.deepEqual(await turn(), first);
+  assert.deepEqual(visible, [[good], [drive, good], [good]]);
+  const replies = channel.deliveries.filter(d => d.kind === "reply-text" && d.markdown === "Fake Agent 已完成");
+  assert.equal(replies.length, 3);
+  assert.ok(replies.every(d => d.target.identity.senderIdentityId === "member"));
 });
 
 test("同一授权下 2→1→2 个工具、模型切换和服务重启都沿用原会话，主动撤权后隔离", async t => {

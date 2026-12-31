@@ -1,7 +1,7 @@
 import Foundation
 
 enum SharingFilter: String {
-    case all = "全部", abnormal = "异常", manual = "单独确认", dependency = "缺依赖", changed = "有变更"
+    case all = "全部", available = "可直接选", abnormal = "异常", manual = "单独确认", dependency = "缺依赖", changed = "有变更"
 }
 
 struct SharingQuery: Equatable {
@@ -59,6 +59,7 @@ struct SharingRow: Identifiable {
     func matches(_ filter: SharingFilter) -> Bool {
         switch filter {
         case .all: return true
+        case .available: return item.canSelect && !stale && !needsReview && missing.isEmpty && !failedCheck
         case .abnormal: return !item.canSelect || stale || !missing.isEmpty || failedCheck
         case .manual: return needsReview
         case .dependency: return !missing.isEmpty
@@ -119,7 +120,7 @@ struct SharingCatalog {
             unavailableReasons = []
         }
         let text = query.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filters: [SharingFilter] = [.all, .abnormal, kind == .tools ? .manual : .dependency, .changed]
+        let filters: [SharingFilter] = [.all, .available, .abnormal, kind == .tools ? .manual : .dependency, .changed]
         self.filters = filters
         var counts: [SharingFilter: Int] = [:]
         var selected = 0

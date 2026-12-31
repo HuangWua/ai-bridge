@@ -426,6 +426,11 @@ private func testSharingCatalogAndBulkEdits() async throws {
     let original = SharingKind.tools.selections(base)
     let all = catalog()
     try require(all.counts[.all] == 93 && all.selectedCount == 45 && all.sources.count == 4, "统计完整工具清单")
+    let direct = catalog(SharingQuery(filter: .available))
+    try require(!direct.groups.isEmpty && direct.groups.flatMap(\.rows).allSatisfy {
+        $0.item.canSelect && !$0.needsReview && !$0.stale && !$0.failedCheck
+    }, "直接选择筛选不包含失效、漂移或需单独确认的工具")
+    try require(catalog(SharingQuery(filter: .available), .skills).groups.isEmpty, "缺依赖技能不能标为可直接选")
     try require(all.groups.filter { $0.commonFailure != nil }.map(\.id) == ["beta"], "只合并整组同原因的失败")
     try require(catalog(SharingQuery(filter: .dependency), .skills).counts[.dependency] == 22, "按草稿计算技能依赖")
     let result = catalog(search)
@@ -473,6 +478,10 @@ private func testSharingCatalogAndBulkEdits() async throws {
     store.setString(["members", "model"], value: "sample")
     try require(catalog().selectedCount == 48 && store.lastSharingAddition.isEmpty, "后续编辑使撤销失效")
     try require(store.sharingChanges == (5, 3, 0, 1, 1), "按正式配置区分新增、更新和其他设置")
+    store.resetDraft()
+    try require(store.inventoryIsCurrent, "重置无关编辑保留清单")
+    store.setReadOnlyRoots(["/Example/Shared"])
+    try require(!store.inventoryIsCurrent, "共享目录变化后不可沿用旧的技能核验结果")
     store.resetDraft()
     store.setSkillRoot("/tmp/sample")
     let offline = catalog(SharingQuery(source: "alpha")).groups[0]
@@ -1867,10 +1876,114 @@ private func testServiceStatusOlderHelperCompatibility() throws {
     try require(old.title == "Bridge 服务已就绪" && !old.isStarting, "旧助手字段缺省仍可读取")
 }
 
+@MainActor
+private func testFirstChat(_ scenario: String) async throws {
+    let old = String(repeating: "a", count: 64), new = String(repeating: "b", count: 64)
+    let digest = String(repeating: "d", count: 64)
+    var original = config(revision: 1)
+    original.setValue(.bool(false), at: ["members", "enabled"])
+    if scenario == "shared" { original.setValue(.array([.string("/Example")]), at: ["members", "sharing", "readOnlyRoots"]) }
+    var enabled = original
+    enabled.setValue(.bool(true), at: ["members", "enabled"])
+    var candidate = enabled
+    candidate.setValue(.number(2), at: ["revision"])
+    if scenario == "unexpected" { candidate.setValue(.bool(true), at: ["members", "sharing", "publicSearch"]) }
+    func status(_ config: JSONValue, _ revision: Int, _ digest: String, _ enabled: Bool) throws -> JSONValue {
+        var value = try json(snapshot(config, digest: digest, revision: revision))
+        value.setValue(.bool(scenario != "busy"), at: ["canApply"])
+        value.setValue(try json(MemberUsage(enabled: enabled, users: 0, total: 0, active: 0, queued: 0)),
+                       at: ["service", "runtime", "members"])
+        if scenario == "unready" && revision == 2 { value.setValue(.bool(false), at: ["service", "runtime", "ready"]) }
+        return value
+    }
+    let changes = [ConfigChange(path: "/members/enabled", before: .bool(false), after: .bool(true), risk: "high")]
+    let preview = ConfigPreview(currentRevision: 1, nextRevision: 2, currentDigest: old, candidateDigest: new,
+        candidate: candidate, changes: changes, changeDigest: digest, configurationWarnings: [], inventoryWarnings: [])
+    let result = ConfigApplyResult(currentRevision: 1, nextRevision: 2, currentDigest: old, candidateDigest: new,
+        candidate: candidate, changes: changes, changeDigest: digest, configurationWarnings: [], inventoryWarnings: [],
+        applied: true, serviceRestarted: true, backupFile: nil)
+    let client = ScriptedClient(responses: [
+        "snapshot": [try status(original, 1, old, false), try status(candidate, 2, scenario == "mismatch" ? old : new, true)],
+        "history": [.array([]), .array([])], "preview": [try json(preview)], "apply": [try json(result)],
+    ])
+    let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
+    await store.refresh()
+    if scenario == "draft" { store.setBool(["members", "sharing", "publicSearch"], value: true) }
+    let before = store.draft
+    let proposal = await store.prepareFirstChat()
+    let requests = await client.requests(for: "preview")
+    try require(store.draft == before && store.preview == nil, "首次开通预览或取消不得改动原草稿")
+    if ["shared", "busy", "draft"].contains(scenario) {
+        try require(proposal == nil && requests.isEmpty && store.firstChatBlocker != nil, "有共享、在途任务或草稿时不能快捷开通")
+        return
+    }
+    try require(requests.count == 1 && requests.first?.value(at: ["draft"]) == enabled, "只预览一个开关")
+    if scenario == "unexpected" {
+        try require(proposal == nil && store.errorMessage != nil, "变更清单漏报共享变更也必须拦截")
+        return
+    }
+    guard let proposal else { throw RegressionFailure.assertion("未取得首次开通预览 \(store.errorMessage ?? "")") }
+    if scenario == "edited" { store.setBool(["members", "sharing", "publicSearch"], value: true) }
+    if scenario != "cancel" { await store.confirmFirstChat(proposal) }
+    let writes = await client.requests(for: "apply")
+    let scans = await client.requests(for: "inventory")
+    try require(scans.isEmpty, "首次开通不能主动扫描本机来源")
+    if scenario == "cancel" || scenario == "edited" {
+        try require(writes.isEmpty && store.boolValue(["members", "enabled"]) == false, "取消或确认前草稿变化不能写配置")
+        try require(store.hasChanges == (scenario == "edited"), "必须保留确认期间的新草稿")
+        return
+    }
+    try require(writes.count == 1 && writes[0].value(at: ["draft"]) == enabled &&
+                writes[0].value(at: ["confirmedChangeDigest"]) == .string(digest), "仅应用已确认差异一次")
+    if scenario == "mismatch" {
+        try require(store.errorMessage != nil && store.hasChanges, "回读与回执不一致必须保留草稿并告警")
+    } else if scenario == "unready" {
+        try require(store.notice?.tone == .warning, "未确认服务就绪不能提示成功")
+    } else {
+        try require(store.revision == 2 && !store.hasChanges && store.notice?.message.contains("核对实际回复") == true,
+                    "回读通过后应提示去企微试发，不声称用户收到")
+    }
+}
+
+private func testFirstChatReceipts() throws {
+    func hint(_ status: String, _ text: String?, _ delivery: String?) -> String {
+        PrivateChatSummary.Reply(id: "T", status: status, revision: 1, receivedMs: nil, expiresMs: nil,
+            cliVersion: nil, textReceipt: text, delivery: delivery, files: []).firstChatGuidance
+    }
+    try require(hint("RUNNING", nil, nil).contains("正在处理"), "已接收后不能要求重新试发")
+    try require(hint("WAITING_INPUT", nil, nil).contains("补充信息"), "追问应引导在原会话里继续")
+    try require(hint("SUCCEEDED", "UNCERTAIN", "UNCERTAIN").contains("待核对"), "生成答复不能代替企微回执")
+    try require(hint("SUCCEEDED", "ACKED", "FAILED").contains("文件未全部送达"), "附件交付失败单独提示")
+    try require(hint("FAILED", "ACKED", "DELIVERED").contains("尚未确认完成"), "送达失败提示不是首聊成功")
+    try require(hint("SUCCEEDED", "ACKED", "DELIVERED").contains("核对实际回复"), "真实收件由企微用户确认")
+}
+
+@MainActor
+private func testFileEnvironmentReport() async throws {
+    let partial = FileEnvironment(available: ["基础问答"], limited: ["Office 文档预览"], missing: ["LibreOffice"], advice: "可继续安装")
+    let full = FileEnvironment(available: ["基础问答", "Office 文档预览"], limited: [], missing: [], advice: "组件检查通过")
+    let line = "FILE_REPORT " + (try JSONEncoder().encode(partial)).base64EncodedString()
+    try require(FileEnvironment.installationReport(line) == partial, "安装器应完整接受中文组件报告")
+    try require(FileEnvironment.installationReport("FILE_REPORT -") == .unknown &&
+                FileEnvironment.installationReport("EXISTING 4.2.12 READY PRESENT UPGRADE") == nil, "组件缺失不能干扰安装或升级状态机")
+    let client = ScriptedClient(responses: ["fileEnvironment": [try json(partial), try json(full)]])
+    let store = BridgeStore(client: client, diagnostics: AppDiagnosticLogger(stateDir: nil))
+    await store.checkFileEnvironment()
+    try require(store.fileEnvironment == partial, "控制台应显示缺少的组件")
+    await store.checkFileEnvironment()
+    let checks = await client.requests(for: "doctor")
+    try require(store.fileEnvironment == full && checks.isEmpty && store.errorMessage == nil, "复查必须替换旧结果且不运行完整检查")
+}
+
 @main
 private struct BridgeStoreRegressionTests {
     static func main() async {
         do {
+            for scenario in ["cancel", "success", "busy", "shared", "draft", "unexpected", "edited", "mismatch", "unready"] {
+                try await testFirstChat(scenario)
+            }
+            try testFirstChatReceipts()
+            try await testFileEnvironmentReport()
             try await testPrivateSummaryPageIsScopedToCurrentRevision()
             try await testDashboardReadKeepsDraftAndMaintenanceBlock()
             try await testConfigurationStatusRefreshPreservesQueueDraft()

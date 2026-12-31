@@ -17,6 +17,7 @@ const inventoryRequestSchema = z.object({
 }).strict();
 const historyRequestSchema = z.object({ command: z.literal("history"), operationId: operationIdSchema }).strict();
 const doctorRequestSchema = z.object({ command: z.literal("doctor"), operationId: operationIdSchema }).strict();
+const fileEnvironmentRequestSchema = z.object({ command: z.literal("fileEnvironment"), operationId: operationIdSchema }).strict();
 const serviceRequestSchema = z.object({
   command: z.literal("service"),
   operationId: operationIdSchema,
@@ -94,6 +95,7 @@ export const controlRequestSchema = z.discriminatedUnion("command", [
   inventoryRequestSchema,
   historyRequestSchema,
   doctorRequestSchema,
+  fileEnvironmentRequestSchema,
   serviceRequestSchema,
   previewRequestSchema,
   applyRequestSchema,

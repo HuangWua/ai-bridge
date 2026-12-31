@@ -19,6 +19,12 @@ for (const version of [0, 18, 19, 21]) for (const missing of ["selection", "pack
     const file = path.join(state, "bridge.sqlite"), configPath = path.join(dir, "config.json");
     const config = testConfig(dir, state);
     config.wecom.enabled = true;
+    // A saved, disconnected drive must not fail service startup before the
+    // separate, deliberately failing CLI gate. This fixture cannot connect.
+    if (missing === "selection") {
+      config.members.sharing.readOnlyRoots = [path.join(dir, "disconnected")];
+      config.members.sharing.skillRoot = path.join(dir, "disconnected");
+    }
     // A retired path (or baseline) cannot supply an executable.
     await writeFile(configPath, JSON.stringify({ ...config, codex: { ...config.codex, binary: process.execPath } }), { mode: 0o600 });
     await writePrivateJson(path.join(state, "codex-runtimes/baseline.json"), { ignored: true });

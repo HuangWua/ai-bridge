@@ -92,8 +92,9 @@ struct SharingList: View {
                 }
                 Button("清除筛选") { state.query = SharingQuery() }
             } else if store.inventoryIsCurrent {
-                Text("没有发现可共享的能力").font(.headline)
-                Text("在 Codex 中检查来源是否已启用，然后刷新清单。").foregroundStyle(AppPalette.slate)
+                Text("这类清单暂时为空").font(.headline)
+                Text("请检查本机 Codex 是否已启用来源，再刷新清单。点右上角「找不到或选不了？」查看扫描结果。")
+                    .foregroundStyle(AppPalette.slate)
             } else {
                 Text(store.inventoryRefreshing ? "正在刷新清单" : "请刷新清单后选择要共享的能力。")
             }
@@ -263,8 +264,11 @@ struct SharingChoice: View {
                     .controlSize(.small).fixedSize()
                     .accessibilityLabel("确认 \(item.key) 的共享权限，仅更新草稿")
             }
-            Button { showDetails(from: .info) } label: { Image(systemName: "info.circle") }
-                .buttonStyle(.plain).foregroundStyle(AppPalette.slate)
+            Button { showDetails(from: .info) } label: {
+                if item.canSelect { Image(systemName: "info.circle") }
+                else { Text("查看原因").font(.callout).fixedSize() }
+            }
+                .buttonStyle(.plain).foregroundStyle(item.canSelect ? AppPalette.slate : AppPalette.blue)
                 .focused($focus, equals: .info)
                 .accessibilityLabel("查看 \(item.key) 的来源和授权")
                 .popover(isPresented: $showingDetails) { details }
@@ -279,7 +283,7 @@ struct SharingChoice: View {
     @ViewBuilder private var status: some View {
         if let warning = row.warning {
             Text(groupedFailure ? "不可用" : warning)
-                .lineLimit(row.missing.isEmpty ? 1 : 2).help(warning)
+                .lineLimit(row.item.canSelect && row.missing.isEmpty ? 1 : 2).help(warning)
         } else if row.item.route == "explicit" {
             Text("仅限点名").foregroundStyle(AppPalette.slate)
         } else if row.visible && row.change == nil {

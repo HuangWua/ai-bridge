@@ -29,11 +29,16 @@ fi
 npm ci --no-audit --no-fund
 npm run build
 cmp src/compute/file-tools.py dist/compute/file-tools.py
-deps="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies"
-if [[ ! -x "$deps/python/bin/python3" ]] || ! "$deps/python/bin/python3" -I -B -c 'import pandas, xlsxwriter, PIL, pypdfium2' 2>/dev/null; then
-  print '本机部分高级表格、图像和 PDF 工具缺少依赖，见 README.md。'
-fi
-[[ -x "$deps/native/libreoffice-headless/libreoffice/LibreOfficeDev.app/Contents/MacOS/soffice" ]] || print '本机缺少 Office 预览组件。'
+node --input-type=module - <<'JS'
+import { inspectFileEnvironment } from "./dist/compute/file-environment.js";
+const report = await inspectFileEnvironment().catch(() => null);
+if (!report) console.log("文件环境暂未核实。可继续安装，稍后在系统设置的上线检查中重试。");
+else {
+  console.log("可用　" + report.available.join("、"));
+  if (report.limited.length) console.log("受限　" + report.limited.join("、") + "\n缺少或未通过检查　" + report.missing.join("、"));
+  console.log(report.advice);
+}
+JS
 if [[ ${1:-} == --check ]]; then
   node scripts/build-control-app.mjs --config "$PWD/.build/install-check/config.json"
   npm run desktop:verify
@@ -81,4 +86,4 @@ else
 fi
 node scripts/install-personal-service.mjs "$config"
 node dist/cli.js status --config "$config"
-print '请打开 ~/Applications/AI Bridge.app，在「系统设置」开启「接收私聊消息」，预览并应用。'
+print '打开 ~/Applications/AI Bridge.app，在「运行概览」点「开启私聊」，核对企微可见范围后确认，再去企微试发一条消息。'

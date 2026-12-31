@@ -6,6 +6,7 @@ import { z } from "zod";
 import { taskTool, ToolInputError } from "../../agents/task-tools.js";
 import type { AgentSkill } from "../../agents/types.js";
 import { canonicalDigest } from "../../config/canonical.js";
+import { validSharingPart } from "../../config/schema.js";
 import type { TrustedPluginFingerprint } from "../../config/plugin-trust.js";
 import type { SkillMetadata } from "../../generated/codex/v2/SkillMetadata.js";
 import { isPathInside } from "../../security/paths.js";
@@ -123,25 +124,54 @@ export function skillKey(s: SkillMetadata) {
   return (s.pluginId ?? s.scope) + "/" + s.name;
 }
 
+const collectionPath = path.sep + path.join(".agents", "skills") + path.sep;
+
+// Without a Git checkout Codex looks for .agents/skills under the given
+// working directory. Use that base only for discovery, never for grants.
+export function projectSkillSource(source: string) {
+  const marker = (source + path.sep).lastIndexOf(collectionPath);
+  if (marker >= 0) return { cwd: source.slice(0, marker) || path.parse(source).root, directory: source };
+  const cwd = path.basename(source) === ".agents" ? path.dirname(source) : source;
+  return { cwd, directory: path.join(cwd, ".agents", "skills") };
+}
+
+// Codex discovers skills recursively. Only accept its exact SKILL.md entry
+// below a known root. verifiedBody also checks the real path and link count.
+function localEntry(root: string, file: string) {
+  if (!isPathInside(root, file) || path.resolve(file) !== file) return false;
+  const marker = root.lastIndexOf(collectionPath);
+  const collection = marker < 0 ? root : root.slice(0, marker + collectionPath.length);
+  const parts = path.relative(collection, file).split(path.sep);
+  if (parts.pop() !== "SKILL.md" || !parts.length) return false;
+  return parts.every(part => /^[^\s./\\\p{Cc}][^/\\\p{Cc}]*$/u.test(part));
+}
+
 export async function sharedSkill(skill: SkillMetadata, project: string | null, plugin?: TrustedPluginFingerprint,
   readOnlyRoots: readonly string[] = []): Promise<SharedSkill> {
   const { name, pluginId, description } = skill;
   const short = name.split(":").at(-1)!;
-  if (!skill.enabled || !/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}$/u.test(name)
-    || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/u.test(short)) throw new SkillSourceError("技能未启用或标识无效");
-  if (!pluginId && name === "data-repair") throw new SkillSourceError("数据变更流程不在共享范围");
+  if (!skill.enabled) throw new SkillSourceError("技能已停用，请在 Codex 中启用后刷新");
+  if (name.length > 128 || name.trim() !== name || !validSharingPart(name)
+    || !/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_. ()（）-]*(?::[\p{L}\p{N}_][\p{L}\p{M}\p{N}_. ()（）-]*)?$/u.test(name))
+    throw new SkillSourceError("技能标识无效，请检查 SKILL.md 的 name");
+  const folder = path.basename(path.dirname(skill.path));
+  if (!pluginId && (name === "data-repair" || folder === "data-repair")) throw new SkillSourceError("数据变更流程不在共享范围");
   const home = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
   const common = path.join(short, "SKILL.md");
-  const repo = project && skill.scope === "repo" && !pluginId ? path.join(project, ".agents", "skills") : undefined;
+  const repo = project && skill.scope === "repo" && !pluginId ? projectSkillSource(project).directory : undefined;
   let origin = skill.path;
   if (pluginId) {
     if (!plugin || plugin.id !== pluginId) throw new SkillSourceError("本地插件无法核对");
     origin = path.join(plugin.sourceRoot, "skills", common);
     const installed = path.join(installedPluginRoot(pluginId, plugin.version), "skills", common);
     if (skill.path !== origin && skill.path !== installed) throw new SkillSourceError("技能来源不匹配");
-  } else if (repo ? path.join(repo, common) !== skill.path
-    : skill.scope !== "user" || ![home, path.join(homedir(), ".agents")].some(root => path.join(root, "skills", common) === skill.path)) {
-    throw new SkillSourceError("技能不在可核对的本机来源中");
+  } else {
+    // Codex names come from front matter, not necessarily the folder name.
+    // Both the physical entry and its name remain part of the reviewed pin.
+    const local = skill.scope === "user" && [home, path.join(homedir(), ".agents")]
+      .some(root => localEntry(path.join(root, "skills"), skill.path));
+    if (!(repo ? localEntry(repo, skill.path) : local))
+      throw new SkillSourceError("不在已选技能来源中，请选择项目或对应的 .agents/skills 目录");
   }
   const { body, policy } = await verifiedBody(skill.path, origin);
   // A separately shared tree already grants access to its live documents.

@@ -121,19 +121,22 @@ struct SharingView: View {
     }
 
     private var setup: some View {
-        let title = scanFailed ? "清单刷新失败" : store.inventoryIsCurrent ? "没有发现可共享的能力"
+        let title = scanFailed ? "清单刷新失败" : store.inventoryIsCurrent ? "这次没有找到可共享的工具或技能"
             : store.hasScannedInventory ? "清单已失效，请重新刷新" : "先发现本机的工具和技能"
-        let warnings = store.inventory?.warnings ?? [store.inventoryRefreshWarning].compactMap { $0 }
+        let warnings = (store.inventory?.warnings ?? [store.inventoryRefreshWarning].compactMap { $0 })
+            + (store.inventory?.notes ?? [])
         return VStack(spacing: 12) {
             Image(systemName: scanFailed ? "exclamationmark.triangle" : "square.stack.3d.up")
                 .font(.largeTitle).foregroundStyle(scanFailed ? AppPalette.amber : AppPalette.blue)
                 .accessibilityHidden(true)
             Text(title).font(.title3.bold()).foregroundStyle(AppPalette.navy)
+            Text(navigation.current == .skills
+                 ? "先在本机 Codex 启用技能。项目里的技能可从右上角「技能目录」添加。"
+                 : "只列出这台 Mac 当前用户在 Codex 启用的来源。基础私聊无需选择工具。")
+                .fixedSize(horizontal: false, vertical: true)
             if !warnings.isEmpty {
                 ScrollView { Text(warnings.joined(separator: "\n")).textSelection(.enabled) }
                     .frame(maxHeight: 86)
-            } else if store.inventoryIsCurrent {
-                Text("请在本机 Codex 中检查来源是否已启用，然后再试。")
             }
             Text("刷新可能连接来源或要求登录。选择只会修改草稿，预览并应用后才会共享。")
                 .font(.callout).foregroundStyle(AppPalette.slate)
@@ -177,18 +180,13 @@ struct SharingView: View {
                         if store.inventoryIsCurrent, let date = store.inventory?.capturedAt {
                             Text("已刷新 \(BridgeDateTimeFormat.localShort(date)) ·")
                         }
-                        Text("使用说明")
+                        Text("找不到或选不了？")
                     }
                     .font(.caption).foregroundStyle(AppPalette.slate)
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showingHelp) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("从发现到生效").font(.headline)
-                        Text("刷新清单会发现本机能力，可能连接来源。选择只改草稿，预览并应用后再核对正式范围。")
-                        Text("Codex 自主选用已共享的技能和工具。工具说明、技能正文和已授权文档更新会自动生效，来源、权限或依赖变化时请重新确认。")
-                        Text("需单独确认的工具不会批量加入。确认后机器人可免询问调用，共用上游账号的可读范围。").foregroundStyle(AppPalette.amber)
-                    }.frame(width: 340, alignment: .leading).padding()
+                    SharingDiscoveryHelp(inventory: store.inventory, page: navigation.current)
                 }
             }
         }
@@ -268,7 +266,7 @@ struct SharingView: View {
         } else if !store.inventoryIsCurrent && !catalog.sources.isEmpty && !store.draftConflict {
             hint("当前只列出已有选择，可移除。新增或重新确认前，请先刷新清单。")
         } else if store.inventoryIsCurrent && !catalog.sources.isEmpty && firstShare {
-            hint("首次共享时，勾选只会修改草稿。请先核实只读权限，再预览和应用。")
+            hint("勾选后先查看草稿，生成变更清单并确认应用，再核对已生效。")
         }
     }
 
@@ -335,7 +333,9 @@ struct SharingView: View {
     private var source: some View {
         let root = store.stringValue(["members", "sharing", "skillRoot"])
         return VStack(alignment: .leading, spacing: 12) {
-            Text("额外的技能发现目录").font(.headline)
+            Text("项目技能目录").font(.headline)
+            Text("可选项目根目录、项目中的 .agents/skills、其中的分组或单个技能文件夹。")
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Text(root.isEmpty ? "使用本机 Codex 已发现的技能" : root)
                     .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
@@ -346,15 +346,22 @@ struct SharingView: View {
                 Button("选择目录…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
+                    panel.showsHiddenFiles = true
                     panel.canChooseFiles = false
                     panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK, let url = panel.url { store.setSkillRoot(url.resolvingSymlinksInPath().path) }
+                    if panel.runModal() == .OK, let url = panel.url { store.setSkillRoot(url.path) }
                 }
                 #endif
                 if !root.isEmpty { Button("移除") { store.setSkillRoot(nil) } }
             }
-            Text("此处只用于发现技能。变更后请重新刷新。目录读取权限在通用能力中另行选择。")
+            Text("选择目录只用于发现技能，不会共享项目文件。更换或移除目录后请刷新清单。")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            Button("刷新清单（可能连接来源）") {
+                showingSource = false
+                Task { await store.refreshInventory() }
+            }
+            .disabled(store.inventoryRefreshing || store.isBusy)
+            .help("可能连接来源或要求登录，只会更新清单")
         }
     }
 
@@ -364,18 +371,40 @@ struct SharingView: View {
             HStack {
                 Text("共享只读目录").fontWeight(.medium)
                 Spacer()
+                if !roots.isEmpty { refreshButton }
                 #if BRIDGE_PREVIEW
                 Button("添加示例目录") { store.setReadOnlyRoots(roots + ["/Example/Shared"]) }
                 #else
                 Button("添加目录…") { choosingFolders = true }
                 #endif
             }
-            Text("所有私聊成员都能通过 Codex 读取所选目录及其子目录，包括隐藏文件和配置文件。请先移出私人资料、凭据和指向它们的硬链接。移除全部目录可关闭本机命令读取。")
+            Text("所有私聊成员都能读取所选目录及子目录，包括隐藏文件。先移出私人资料、凭据和相关硬链接。网盘请选已下载的团队资料子目录。移除所有目录可关闭本机命令读取。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if store.inventoryRefreshing {
+                ProgressView("正在核对目录…").controlSize(.small)
+            } else if scanFailed, let warning = store.inventoryRefreshWarning {
+                InlineNotice(icon: "exclamationmark.triangle", text: warning, tone: .warning)
+            } else if !roots.isEmpty {
+                let count = store.inventory?.rootIssues?.count ?? 0
+                Text(store.inventoryIsCurrent ? "上次刷新时，\(roots.count - count) 个目录可用，\(count) 个暂停读取。"
+                     : "刷新清单可核对目录是否在线，可能连接工具来源。")
+                    .font(.callout).foregroundStyle(.secondary)
+                if store.inventoryIsCurrent && count > 0 {
+                    Text("请重新连接原目录、确认读取权限后刷新，或移除失效目录。其他目录仍可用。")
+                        .font(.callout).foregroundStyle(AppPalette.amber).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             ForEach(roots, id: \.self) { root in
                 HStack {
                     Label(root, systemImage: "folder").lineLimit(2).truncationMode(.middle)
                         .textSelection(.enabled).help(root)
+                    if store.inventoryIsCurrent, let index = roots.firstIndex(of: root),
+                       let issue = store.inventory?.rootIssues?.first(where: { $0.index == index }) {
+                        Label(issue.reason, systemImage: "externaldrive.badge.exclamationmark")
+                            .font(.callout).foregroundStyle(AppPalette.amber)
+                            .fixedSize()
+                            .help("当前不会读取。请重新连接原目录后刷新，或从草稿中移除。")
+                    }
                     Spacer()
                     Button("移除") { store.setReadOnlyRoots(roots.filter { $0 != root }) }
                         .accessibilityLabel("移除目录 \(root)")
@@ -386,7 +415,7 @@ struct SharingView: View {
         .fileImporter(isPresented: $choosingFolders, allowedContentTypes: [.folder], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                store.setReadOnlyRoots(store.readOnlyRoots + urls.map { $0.resolvingSymlinksInPath().path })
+                store.setReadOnlyRoots(store.readOnlyRoots + urls.map(\.path))
             case .failure(let error):
                 store.errorMessage = error.localizedDescription
             }
@@ -478,6 +507,43 @@ private struct SharingCheckDetails: View {
                 Image(systemName: "chevron.right").font(.caption)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityHint("定位到\(kind.title)中的这项能力")
+    }
+}
+
+private struct SharingDiscoveryHelp: View {
+    let inventory: CapabilityInventory?
+    let page: SharingPage
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if let inventory {
+                    Text("本次刷新").font(.headline)
+                    let count = inventory.items.filter { $0.kind == (page == .tools ? .tools : .skills) }
+                    Text("找到 \(count.count) 项，其中 \(count.filter { !$0.canSelect }.count) 项未通过来源或权限核对。")
+                    if !inventory.warnings.isEmpty {
+                        Text(inventory.warnings.joined(separator: "\n")).foregroundStyle(AppPalette.amber)
+                    }
+                    if let notes = inventory.notes, !notes.isEmpty { Text(notes.joined(separator: "\n")) }
+                    Divider()
+                }
+                Text("清单里找不到").font(.headline)
+                Text("先清除搜索和筛选。在运行服务的 Mac 上，用同一个用户打开 Codex，检查来源是否启用，再刷新清单。系统技能和平台托管来源不参与共享。")
+                if page == .skills {
+                    Text("项目技能请点「技能目录」。确认项目下有 .agents/skills/技能文件夹/SKILL.md，文件开头有 name 和 description。")
+                } else {
+                    Text("请在 Codex 中确认 MCP 服务已连接、已登录且能列出工具。安装插件后仍需启用其来源。")
+                }
+                Text("看到但不能选").font(.headline)
+                Text(page == .skills
+                     ? "点技能名称查看原因。遇到「缺依赖」，点「定位依赖」选择对应的只读工具，再返回核对。"
+                     : "点工具名称查看原因。仅在核实工具和账号只读后使用「单独确认」。写入、逐次询问或额外资源不能通过批量添加放行。")
+                Text("勾选只改草稿。确认应用后，所有私聊成员共用所选能力和来源账号的可读范围。")
+                    .foregroundStyle(AppPalette.amber)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding()
+        }
+        .frame(width: 400, height: 370)
     }
 }
 

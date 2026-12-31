@@ -78,6 +78,7 @@ private struct ExistingInstallation {
 
 private final class SetupModel: ObservableObject {
     @Published var stage = "WELCOME"
+    @Published var files: FileEnvironment?
     @Published var bot = ""
     @Published var secret = ""
     @Published var needsQuit = false
@@ -91,12 +92,13 @@ private final class SetupModel: ObservableObject {
          "ERROR_WRITE", "ERROR_SPACE", "ERROR_SERVICE", "ERROR_CONTROL", "ERROR_APP_OPEN",
          "ERROR_BUSY", "ERROR_NOT_READY", "ERROR_PREFLIGHT", "ERROR_CHANGED", "ERROR_RESTORED"].contains(stage)
     }
-    var busy: Bool { ["UNPACK","CLI","CHECK","SERVICE","CONTROL","UPGRADE","RESTART"].contains(stage) }
+    var busy: Bool { ["UNPACK","CLI","CHECK","FILE_CHECK","SERVICE","CONTROL","UPGRADE","RESTART"].contains(stage) }
     var error: Bool { stage.hasPrefix("ERROR_") }
     let messages = [
         "UNPACK": "正在解包服务和控制台…",
         "CLI": "正在下载并验证 Codex CLI，请保持网络连接。首次准备可能需要几分钟。",
         "CHECK": "正在检查运行环境并配置控制台…",
+        "FILE_CHECK": "正在本机检查可选的文件组件，缺少组件也能继续安装…",
         "SERVICE": "正在启动后台服务并连接企业微信…",
         "CONTROL": "正在安装控制台…",
         "UPGRADE": "正在复核原配置和任务状态，准备备份并切换服务…",
@@ -136,28 +138,32 @@ private final class SetupModel: ObservableObject {
         needsQuit = false
         upgrading = false
         keptBackups = false
+        files = nil
         stage = "UNPACK"
         let pipe = Pipe()
         input = pipe
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ai-bridge-" + UUID().uuidString)
         DispatchQueue.global(qos: .userInitiated).async {
             unpackAndRun(dir, pipe) { phase in
-                DispatchQueue.main.async {
-                    if let installation = ExistingInstallation(phase) {
-                        self.existing = installation
-                        self.stage = "EXISTING"
-                    } else if phase == "BACKUPS_KEPT" {
-                        self.keptBackups = true
-                    } else {
-                        if phase == "READY" { self.atConnection = true }
-                        self.stage = phase
-                    }
-                    if self.error || phase == "DONE" {
-                        Lifecycle.installing = false
-                        self.input = nil
-                    }
-                }
+                DispatchQueue.main.async { self.receive(phase) }
             }
+        }
+    }
+    func receive(_ phase: String) {
+        if let report = FileEnvironment.installationReport(phase) {
+            files = report
+        } else if let installation = ExistingInstallation(phase) {
+            existing = installation
+            stage = "EXISTING"
+        } else if phase == "BACKUPS_KEPT" {
+            keptBackups = true
+        } else {
+            if phase == "READY" { atConnection = true }
+            stage = phase
+        }
+        if error || phase == "DONE" {
+            Lifecycle.installing = false
+            input = nil
         }
     }
     func submit(repairOnly: Bool = false) {
@@ -236,7 +242,8 @@ private struct InstallationPreview: View {
 }
 
 private struct Installer: View {
-    @StateObject private var model = SetupModel()
+    @StateObject private var model: SetupModel
+    init(model: SetupModel = SetupModel()) { _model = StateObject(wrappedValue: model) }
     private var current: Int {
         if model.stage == "DONE" { return 2 }
         return model.atConnection || model.existing != nil ? 1 : 0
@@ -293,7 +300,8 @@ private struct Installer: View {
                 } else if let installed = model.existing {
                     Text("已安装 AI Bridge \(installed.version) 控制台。请打开「运行概览」核对服务和企微连接状态。")
                 } else {
-                    Text("在「系统设置 → 企微与服务」开启「接收私聊消息」，再到「变更与回滚」生成清单并确认应用。")
+                    Text("打开 AI Bridge，在「运行概览」选择「开启私聊」，核对接收范围后确认，再去企微试发一条消息。")
+                    Text("基础问答无需共享工具或目录。建议先在企微后台只允许自己联系机器人。").foregroundStyle(.secondary)
                 }
                 Text("现在可以推出安装磁盘。").foregroundStyle(.secondary)
             } else {
@@ -301,6 +309,9 @@ private struct Installer: View {
                 Text("点击「开始准备」检查本机版本。已有安装可直接升级，无需卸载或重填凭据。找不到 App 时，也能只补装原版控制台。")
                 Text("首次安装请登录 Codex，准备支持长连接的企微机器人并预留 3 GB 空间。同一机器人请勿连接多台设备。").foregroundStyle(.secondary)
                 Text("升级前会显示版本，确认后才会替换。").font(.callout.bold())
+            }
+            if let files = model.files, ["READY", "EXISTING", "DONE"].contains(model.stage) {
+                FileEnvironmentView(report: files, compact: true)
             }
             Spacer(minLength: 0)
             Divider()
@@ -335,6 +346,15 @@ private struct Installer: View {
     }
 }
 
+#if BRIDGE_PREVIEW
+// Offscreen gallery only. No extraction, helper, account or input pipe.
+func previewInstaller(_ phases: [String], expected: String) -> some View {
+    let model = SetupModel()
+    phases.forEach(model.receive)
+    precondition(model.stage == expected && model.files != nil && !model.busy)
+    return Installer(model: model).disabled(true).background(Color(nsColor: .windowBackgroundColor))
+}
+#else
 @main
 struct SetupApplication: App {
     @NSApplicationDelegateAdaptor(Lifecycle.self) private var lifecycle
@@ -342,3 +362,4 @@ struct SetupApplication: App {
         Window("安装 AI Bridge",id:"setup") { Installer() }.windowResizability(.contentSize)
     }
 }
+#endif

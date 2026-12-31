@@ -19,9 +19,9 @@ export const MAX_INLINE_IMAGE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_STREAM_WINDOW_MS = 300_000;
 export const fileAckTimeoutSchema = z.number().int().min(5_000).max(120_000).multipleOf(1_000).default(30_000);
 
-const identity = z.string().max(320).regex(/^[a-zA-Z0-9_@.:-]+\/[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/u)
-  .refine(key => key.split("/").every(s => !Object.hasOwn(Object.prototype, s) && s !== "prototype"));
-const selections = z.record(identity, z.string().regex(/^[a-f0-9]{64}$/u))
+export const validSharingPart = (value: string) => !Object.hasOwn(Object.prototype, value) && value !== "prototype";
+const selections = (pattern: RegExp) => z.record(z.string().max(320).regex(pattern)
+  .refine(key => key.split("/").every(validSharingPart)), z.string().regex(/^[a-f0-9]{64}$/u))
   .refine(rows => Object.keys(rows).length <= 500).default({});
 
 // Pins cover the reviewed source, definition and access constraints.
@@ -30,8 +30,8 @@ export const sharingSchema = z.object({
   readOnlyRoots: z.array(z.string().regex(/^\/[^*?{}[\]\\\p{Cc}]+$/u, "共享目录必须是绝对路径，不能包含通配符"))
     .transform(roots => [...new Set(roots)].sort()).default([]),
   skillRoot: z.string().trim().min(1).nullable().default(null),
-  skills: selections,
-  tools: selections,
+  skills: selections(/^[a-zA-Z0-9_@.:-]+\/[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.: ()（）-]*$/u),
+  tools: selections(/^[a-zA-Z0-9_@.:-]+\/[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/u),
   readAttachments: z.boolean().default(true),
   createFiles: z.boolean().default(true),
   publicSearch: z.boolean().default(false),

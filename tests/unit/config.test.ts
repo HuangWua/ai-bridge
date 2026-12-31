@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig, readWeComCredentials } from "../../src/config/load.js";
+import { checkReadOnlyRoots, probeDirectory } from "../../src/config/shared-directories.js";
 import { bridgeConfigSchema, concurrentUserLimit } from "../../src/config/schema.js";
 import { assistantScope } from "../../src/domain/assistant.js";
 import { testConfig } from "../helpers.js";
@@ -209,6 +210,47 @@ test("共用一个模型和速度设置，消息阈值独立调整，不改变�
   }
   base.members.sharing.createFiles = false;
   assert.notEqual(assistantScope(base), scope);
+});
+
+test("目录检查超时时跳过这一项，其他目录继续，恢复后总是重新核实", async t => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "bridge-nas-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const slow = path.join(dir, "slow"), good = path.join(dir, "good");
+  await Promise.all([mkdir(slow), mkdir(good)]);
+  // An expired deadline on an actual child simulates a stuck mount, without mounting anything.
+  const late = probeDirectory(slow, 0);
+  const { available, issues } = await checkReadOnlyRoots([slow, good]);
+  assert.deepEqual(await late, { ok: false, reason: "连接超时" });
+  assert.deepEqual(available, [good]);
+  assert.deepEqual(issues, [{ index: 0, reason: "连接超时" }]);
+  assert.deepEqual((await checkReadOnlyRoots([slow, good])).available, [slow, good]);
+});
+
+test("网盘只允许明确选择某个提供方下的实体资料目录，仍保护资料库、链接和凭据", async t => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "bridge-cloud-")));
+  const oldHome = process.env.HOME;
+  t.after(async () => {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    await rm(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  const library = path.join(home, "Library"), cloud = path.join(library, "CloudStorage");
+  const provider = path.join(cloud, "Example"), team = path.join(provider, "团队资料");
+  await mkdir(team, { recursive: true });
+  await mkdir(path.join(library, "Private"));
+  await symlink(team, path.join(provider, "alias"));
+  const file = path.join(home, "config.json");
+  const config = testConfig(home, path.join(home, "state"));
+  const use = async (dir: string) => {
+    config.members.sharing.readOnlyRoots = [dir];
+    await writeFile(file, JSON.stringify(config), { mode: 0o600 });
+    return loadConfig(file);
+  };
+  assert.deepEqual((await use(team)).members.sharing.readOnlyRoots, [team]);
+  for (const root of [home, library, cloud, provider, path.join(library, "Private"), path.join(provider, "alias")])
+    await assert.rejects(use(root));
+  config.wecom.credentialsFile = path.join(team, "private.json");
+  await assert.rejects(use(team), /credentialsFile/u);
 });
 
 test("只读目录使用真实绝对路径，不能共享凭据、状态或通配符，目录变更隔离会话", async t => {

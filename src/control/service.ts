@@ -12,6 +12,7 @@ import {
   type ConfigPreview,
 } from "../config/manager.js";
 import { runDoctor, type DoctorCheck } from "../runtime/doctor.js";
+import { inspectFileEnvironment } from "../compute/file-environment.js";
 import { createLogger } from "../utils/logger.js";
 import type { ControlRequest } from "./protocol.js";
 import { LocalServiceController, type ServiceOperations, type ServiceStatusSnapshot } from "./local-service.js";
@@ -149,6 +150,8 @@ export class BridgeControlService {
         return this.config.rollback(request.targetRevision, request.expectedRevision, request.expectedDigest);
       case "doctor":
         return this.doctor(this.configPath);
+      case "fileEnvironment":
+        return inspectFileEnvironment();
       case "service":
         if (request.action === "status") {
           const { config } = await this.config.snapshot();

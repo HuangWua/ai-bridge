@@ -6,10 +6,11 @@ import type { Logger } from "pino";
 import { CodexAgentAdapter } from "../adapters/codex/agent-adapter.js";
 import { CodexAppServerClient } from "../adapters/codex/client.js";
 import { MemberPolicyMismatch, type MemberToolPolicy } from "../adapters/codex/member-policy.js";
-import { readSharedSkill, skillReader } from "../adapters/codex/member-skills.js";
+import { projectSkillSource, readSharedSkill, skillReader } from "../adapters/codex/member-skills.js";
 import { openTaskTools } from "../adapters/codex/task-mcp.js";
 import type { MemberEngine, MemberRun, VerifiedScope } from "../agents/member-engine.js";
-import { checkReadOnlyRoots } from "../config/load.js";
+import { checkReadOnlyRoots, probeDirectory } from "../config/shared-directories.js";
+import { isPathInside } from "../security/paths.js";
 import { canonicalDigest } from "../config/canonical.js";
 import { discoverCapabilities } from "../config/inventory.js";
 import { fingerprintLocalPlugin } from "../config/plugin-trust.js";
@@ -19,21 +20,22 @@ import type { CliBuild } from "../codex-runtime/cli-release.js";
 import { readCliSelection } from "../codex-runtime/cli-selection.js";
 
 type Discovery = Awaited<ReturnType<typeof discoverCapabilities>>;
-function sources(config: BridgeConfig) {
+function sources() {
   const home = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
   const files = ["config.toml", "skills", "plugins/cache"].map(f => path.join(home, f));
   files.push(path.join(homedir(), ".agents/skills"));
-  if (config.members.sharing.skillRoot) files.push(path.join(config.members.sharing.skillRoot, ".agents/skills"));
   return files;
 }
 
 async function generation(config: BridgeConfig, candidate?: CliBuild) {
-  const { tools, skills, readOnlyRoots } = config.members.sharing;
-  const files = await Promise.all(sources(config).map(async file => {
+  const { tools, skills, readOnlyRoots, skillRoot } = config.members.sharing;
+  const files = await Promise.all(sources().map(async file => {
     const info = await stat(file).catch(() => null);
     return [file, info && [info.ino, info.size, info.mtimeMs, info.ctimeMs]];
   }));
-  return canonicalDigest([tools, skills, readOnlyRoots, (candidate ?? (await readCliSelection(config)).current).packageDigest, files]);
+  // Keep project mounts out of watchFile and the service filesystem pool.
+  const project = skillRoot && await probeDirectory(projectSkillSource(skillRoot).directory);
+  return canonicalDigest([tools, skills, readOnlyRoots, (candidate ?? (await readCliSelection(config)).current).packageDigest, files, project]);
 }
 
 // Cache exclusions and pins, never live model clients or query results.
@@ -91,10 +93,18 @@ export function memberAgentFactory(config: BridgeConfig, logger: Logger,
     // This factory receives no question or chat history.
     const isolated = run.attachmentsOnly;
     const publicSearch = !isolated && config.members.sharing.publicSearch;
-    const readOnlyRoots = isolated ? [] : config.members.sharing.readOnlyRoots;
-    await checkReadOnlyRoots(readOnlyRoots);
+    const configured = isolated ? [] : config.members.sharing.readOnlyRoots;
+    const { available: readOnlyRoots, issues } = await checkReadOnlyRoots(configured);
+    run.signal.throwIfAborted();
+    const offline = issues.map(item => "只读目录 " + (item.index + 1) + " " + item.reason);
     const tools = isolated ? [] : policy.tools;
-    const skills = isolated ? [] : policy.skills.filter(s => !s.explicitOnly || run.skills.some(pick => pick.path === s.path));
+    const skills = isolated ? [] : policy.skills.filter(s => {
+      if (issues.some(item => isPathInside(configured[item.index]!, s.path))) {
+        offline.push(s.key);
+        return false;
+      }
+      return !s.explicitOnly || run.skills.some(pick => pick.path === s.path);
+    });
     if (run.skills.some(pick => !skills.some(s => s.path === pick.path))) throw new MemberPolicyMismatch("skills");
     try {
       await Promise.all(skills.map(readSharedSkill));
@@ -117,7 +127,7 @@ export function memberAgentFactory(config: BridgeConfig, logger: Logger,
       ...(task ? { task } : {}), onVerified: evidence => run.verified?.({ tools: evidence.tools, skills: evidence.skills,
         toolKeys: tools.map(t => t.key).filter(key => !evidence.unavailable.includes(key)), skillKeys: skills.map(s => s.key),
         unavailable: [...snapshot.items.filter(item => item.selected && !item.verified).map(item => item.key),
-          ...evidence.unavailable] }) };
+          ...offline, ...evidence.unavailable] }) };
   }
   async function create(run: MemberRun) {
     let current = await prepare(run);
@@ -135,7 +145,7 @@ export function memberAgentFactory(config: BridgeConfig, logger: Logger,
   }
   return {
     watchSources(changed) {
-      const files = sources(config);
+      const files = sources();
       // A late filesystem notification must reuse discovery already done
       // by a message. Only a missing source needs a same-generation retry.
       refreshLater = () => changed(true);

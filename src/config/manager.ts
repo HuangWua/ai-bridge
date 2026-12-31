@@ -416,7 +416,7 @@ export class ConfigManager {
       revision: advanceRevision ? current.revision + 1 : current.revision,
       updatedAt: advanceRevision ? new Date().toISOString() : current.updatedAt,
     };
-    const candidate = await this.validateCandidateDocument(provisional);
+    const candidate = await this.validateCandidateDocument(provisional, current.members.sharing);
     if (candidate.installationId !== current.installationId) throw new Error("控制台不允许修改 installationId");
     if (candidate.stateDir !== current.stateDir) throw new Error("控制台不允许迁移 stateDir");
     return candidate;
@@ -428,7 +428,7 @@ export class ConfigManager {
     }
   }
 
-  private async validateCandidateDocument(candidate: BridgeConfig): Promise<BridgeConfig> {
+  private async validateCandidateDocument(candidate: BridgeConfig, existing: BridgeConfig["members"]["sharing"]): Promise<BridgeConfig> {
     const directory = path.dirname(this.configPath);
     const temporary = path.join(directory, `.${path.basename(this.configPath)}.validate-${process.pid}-${randomUUID()}`);
     const handle = await open(temporary, "wx", 0o600);
@@ -436,7 +436,7 @@ export class ConfigManager {
       await handle.writeFile(prettyCanonicalJson(candidate), "utf8");
       await handle.sync();
       await handle.close();
-      return await loadConfig(temporary);
+      return await loadConfig(temporary, { retainedRoots: existing.readOnlyRoots, retainedSkillRoot: existing.skillRoot });
     } finally {
       await handle.close().catch(() => undefined);
       await unlink(temporary).catch(() => undefined);

@@ -1,6 +1,6 @@
 import { seedCli } from "../fakes/cli.js";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -148,6 +148,72 @@ test("同来源技能更新后自动读取新内容，调用权限变化时单�
   await writeFile(skill.path, "first");
   await factory.warmup(true);
   assert.equal((await factory.listSkills()).length, 1);
+});
+
+test("技能目录与网盘重叠时，无权限不会沿用预热的技能或读取器，重连后仅恢复原授权", async t => {
+  const { factory, config, dir, skills } = await fixture(t);
+  const mount = path.join(dir, "Team"), other = path.join(dir, "Local");
+  const folder = path.join(mount, ".agents/skills/guide");
+  await mkdir(folder, { recursive: true });
+  await mkdir(other);
+  const skill: SkillMetadata = { name: "guide", description: "demo", enabled: true, pluginId: null,
+    scope: "repo", path: path.join(folder, "SKILL.md") };
+  skills.push(skill);
+  await writeFile(skill.path, "sample");
+  const sharing = config.members.sharing;
+  sharing.skillRoot = mount;
+  sharing.readOnlyRoots = [mount, other];
+  const approved = await sharedSkill(skill, mount, undefined, sharing.readOnlyRoots);
+  sharing.skills[approved.key] = approved.pin;
+  await factory.warmup();
+  assert.equal((await factory.listSkills()).length, 1);
+  await chmod(mount, 0);
+  try {
+    const agent = await factory.createAgent(run);
+    try {
+      assert.ok(agent instanceof CodexAgentAdapter && agent["client"] instanceof CodexAppServerClient);
+      const policy = agent["client"]["options"].memberTools!;
+      assert.deepEqual(policy.readOnlyRoots, [other]);
+      assert.deepEqual(policy.skills, []);
+      assert.equal(policy.task, undefined);
+    } finally { await agent.stop(); }
+    await assert.rejects(factory.createAgent({ ...run, skills: [approved] }));
+  } finally { await chmod(mount, 0o700); }
+  assert.deepEqual((await factory.listSkills()).map(s => s.path), [skill.path]);
+  assert.deepEqual(sharing.readOnlyRoots, [mount, other]);
+});
+
+test("已授权目录离线后不进入只读档案，恢复须再核对真实路径，附件模式始终隔离", async t => {
+  const { factory, config, dir } = await fixture(t);
+  const first = path.join(dir, "offline"), other = path.join(dir, "other");
+  await mkdir(other);
+  const roots = config.members.sharing.readOnlyRoots = [first, other];
+  async function permissions(attachmentsOnly = false) {
+    const agent = await factory.createAgent({ ...run, attachmentsOnly });
+    assert.ok(agent instanceof CodexAgentAdapter);
+    const client = agent["client"];
+    assert.ok(client instanceof CodexAppServerClient);
+    const policy = client["options"].memberTools!;
+    await agent.stop();
+    return policy.readOnlyRoots;
+  }
+  assert.deepEqual(await permissions(), [other]);
+  assert.deepEqual(roots, [first, other]);
+  assert.deepEqual(await permissions(true), []);
+  await mkdir(first);
+  assert.deepEqual(await permissions(), roots);
+  await chmod(first, 0);
+  try { assert.deepEqual(await permissions(), [other], "无权读取时只暂停该目录"); }
+  finally { await chmod(first, 0o700); }
+  await rm(first, { recursive: true });
+  await writeFile(first, "not a directory");
+  assert.deepEqual(await permissions(), [other]);
+  await rm(first);
+  await symlink(other, first);
+  assert.deepEqual(await permissions(), [other], "原目录被替换为链接时拒绝该路径，其他目录仍可用");
+  config.members.sharing.readOnlyRoots = [first];
+  assert.deepEqual(await permissions(), [], "只剩失效目录时不授予读取权限");
+  assert.deepEqual(await permissions(true), []);
 });
 
 test("搜索由共享开关决定，显式仅附件从不提供搜索", async t => {

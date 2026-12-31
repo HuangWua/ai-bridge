@@ -1,6 +1,6 @@
 import { canonicalDigest } from "../../src/config/canonical.js";
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +11,8 @@ import { InstanceLock } from "../../src/runtime/single-instance.js";
 import { MaintenanceAdmissionGate, MaintenanceServer } from "../../src/runtime/maintenance.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { testConfig } from "../helpers.js";
+import { loadConfig } from "../../src/config/load.js";
+import { runDoctor } from "../../src/runtime/doctor.js";
 
 class FakeLifecycle implements ConfigServiceLifecycle {
   restarts = 0;
@@ -38,6 +40,32 @@ async function fixture() {
   return { directory, project, state, configPath, config };
 }
 
+test("已有只读目录离线仍可启动、刷新工具和撤销，新的缺失目录不能获准", async t => {
+  const { configPath, config, directory } = await fixture();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const base = await realpath(directory);
+  const missing = path.join(base, "offline");
+  config.members.sharing.readOnlyRoots = [missing];
+  await writeFile(configPath, JSON.stringify(config));
+  const source = await readFile(configPath);
+  const manager = new ConfigManager(configPath);
+  const { config: current, digest } = await manager.snapshot();
+  const revision = current.revision;
+  assert.deepEqual((await loadConfig(configPath, { retainedRoots: true })).members.sharing.readOnlyRoots, [missing]);
+  assert.deepEqual(await manager.inventoryConfig(current, revision, digest), current);
+  const checks = await runDoctor(configPath, { offline: true });
+  assert.ok(checks.find(c => c.name === "配置文件")?.ok);
+  assert.ok(checks.some(c => c.name === "共享只读目录" && !c.ok && c.required && c.detail.includes("离线")));
+  const draft = structuredClone(current);
+  draft.members.sharing.readOnlyRoots = [missing, path.join(base, "another")];
+  await assert.rejects(manager.inventoryConfig(draft, revision, digest));
+  await assert.rejects(manager.preview(draft, revision, digest));
+  draft.members.sharing.readOnlyRoots = [];
+  const preview = await manager.preview(draft, revision, digest);
+  assert.deepEqual(preview.candidate.members.sharing.readOnlyRoots, []);
+  assert.deepEqual(await readFile(configPath), source);
+});
+
 test("人数可独立预览、应用与恢复，不修改共享清单或已有 V10 文件摘要", async t => {
   const env = await fixture();
   t.after(() => rm(env.directory, { recursive: true, force: true }));
@@ -58,6 +86,35 @@ test("人数可独立预览、应用与恢复，不修改共享清单或已有 V
   delete restored.limits.maxConcurrentUsers;
   const reset = await manager.preview(restored, applied.config.revision, applied.digest);
   assert.deepEqual(reset.changes, [{ path: "/limits/maxConcurrentUsers", before: 2, after: 3, risk: "low" }]);
+});
+
+test("首装只确认接收私聊，未确认不写入，不发现来源，应用后回读修订与健康检查", async t => {
+  const env = await fixture(), lifecycle = new FakeLifecycle(true);
+  t.after(() => rm(env.directory, { recursive: true, force: true }));
+  const template = JSON.parse(await readFile(new URL("../../config.example.json", import.meta.url), "utf8"));
+  await writeFile(env.configPath, JSON.stringify({ ...template, stateDir: env.state,
+    wecom: { ...template.wecom, credentialsFile: path.join(env.state, "fixture.json") } }));
+  const manager = new ConfigManager(env.configPath, { lifecycle, maintenance: async () => {},
+    inventory: async () => assert.fail("空白共享范围不能自动扫描") });
+  const { config, digest } = await manager.snapshot(), original = await readFile(env.configPath);
+  assert.equal(config.members.enabled, false);
+  assert.deepEqual(config.members.sharing, template.members.sharing);
+  const draft = structuredClone(config);
+  draft.members.enabled = true;
+  const preview = await manager.preview(draft, config.revision, digest);
+  assert.deepEqual(preview.changes, [{ path: "/members/enabled", before: false, after: true, risk: "high" }]);
+  assert.deepEqual(preview.candidate, { ...draft, revision: 2, updatedAt: preview.candidate.updatedAt });
+  await assert.rejects(manager.apply(draft, config.revision, digest, "f".repeat(64)), /已确认预览不一致/u);
+  assert.deepEqual(await readFile(env.configPath), original);
+  assert.equal(lifecycle.restarts, 0);
+  const result = await manager.apply(draft, config.revision, digest, preview.changeDigest);
+  const saved = await manager.snapshot();
+  assert.equal(result.applied && result.serviceRestarted, true);
+  assert.equal(lifecycle.restarts, 1);
+  assert.deepEqual(lifecycle.healthDigests, [saved.digest]);
+  assert.deepEqual(saved.config, { ...draft, revision: 2, updatedAt: result.candidate.updatedAt });
+  await assert.rejects(manager.apply(draft, config.revision, digest, preview.changeDigest), /配置已被其他操作更新/u);
+  assert.equal(lifecycle.restarts, 1);
 });
 
 test("config apply is revisioned, audited, backed up and service-aware", async () => {
